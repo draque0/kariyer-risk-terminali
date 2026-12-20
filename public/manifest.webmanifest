@@ -1,0 +1,27 @@
+{
+  "name": "Kariyer Risk Terminali",
+  "short_name": "Kariyer Risk",
+  "description": "Üniversite öğrencileri ve profesyoneller için veri odaklı kariyer riski ve yapay zekâ rekabet gücü analiz platformu.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090A0D",
+  "theme_color": "#090A0D",
+  "lang": "tr",
+  "categories": ["education", "productivity", "finance"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
