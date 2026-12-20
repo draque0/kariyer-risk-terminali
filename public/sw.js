@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kariyer-risk-terminali-v2';
+const CACHE_NAME = 'kariyer-risk-terminali-v3';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

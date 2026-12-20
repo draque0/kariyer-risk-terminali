@@ -4,6 +4,7 @@ import {
   BookmarkCheck,
   BookmarkPlus,
   Check,
+  GitBranch,
   Info,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -19,9 +20,6 @@ import {
 import {
   ACADEMIC_STAGE_META,
   DATA_SOURCES_CATALOG,
-  getDepartmentRef,
-  getProfessionRef,
-  getSectorRef,
 } from '../data/trLaborMarketData';
 import type {
   FactorAttribution,
@@ -37,19 +35,24 @@ interface AnalyticalDashboardProps {
   onSaveSnapshot: () => void;
 }
 
-type AttributionTab = 'placement' | 'competitiveness' | 'aiAdaptation' | 'careerFuture';
+type AttributionTab =
+  | 'targetPlacement'
+  | 'expectationAlignment'
+  | 'competitiveness'
+  | 'domainReadiness'
+  | 'aiAdaptation';
 
-function semanticScoreColor(score: number, invert = false): string {
-  const effective = invert ? 100 - score : score;
-  if (effective >= 70) return 'text-emerald-400';
-  if (effective >= 48) return 'text-amber-400';
+function scoreColor(score: number, invert = false): string {
+  const eff = invert ? 100 - score : score;
+  if (eff >= 68) return 'text-emerald-400';
+  if (eff >= 45) return 'text-amber-400';
   return 'text-red-400';
 }
 
-function semanticBarColor(score: number, invert = false): string {
-  const effective = invert ? 100 - score : score;
-  if (effective >= 70) return 'bg-emerald-500';
-  if (effective >= 48) return 'bg-amber-500';
+function barColor(score: number, invert = false): string {
+  const eff = invert ? 100 - score : score;
+  if (eff >= 68) return 'bg-emerald-500';
+  if (eff >= 45) return 'bg-amber-500';
   return 'bg-red-500';
 }
 
@@ -60,56 +63,40 @@ export function AnalyticalDashboard({
   onSaveSnapshot,
 }: AnalyticalDashboardProps) {
   const { statistical: stats, interpretation: interp } = report;
-  const [attrTab, setAttrTab] = useState<AttributionTab>('competitiveness');
+  const [attrTab, setAttrTab] = useState<AttributionTab>('targetPlacement');
   const [selectedCohortId, setSelectedCohortId] =
     useState<PeerComparisonGroup['id']>('department');
-  const [savedFeedback, setSavedFeedback] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
 
   const stageMeta = ACADEMIC_STAGE_META[profile.academicStage];
-  const dept = getDepartmentRef(profile.departmentId);
-  const sector = getSectorRef(profile.targetSectorId);
-  const prof = getProfessionRef(profile.targetProfessionId);
-
   const activeAttributions: FactorAttribution[] = stats.attributions[attrTab];
   const selectedCohort =
     stats.peerComparisons.find((c) => c.id === selectedCohortId) ?? stats.peerComparisons[0];
 
   const cohortChartData = [
-    {
-      metric: 'Rekabet Gücü',
-      Sen: selectedCohort.userCompetitiveness,
-      Referans: selectedCohort.peerCompetitiveness,
-    },
-    {
-      metric: 'AI Adaptasyon',
-      Sen: selectedCohort.userAiAdaptation,
-      Referans: selectedCohort.peerAiAdaptation,
-    },
-    {
-      metric: 'İş Bulma Olasılığı',
-      Sen: selectedCohort.userPlacement,
-      Referans: selectedCohort.peerPlacement,
-    },
+    { metric: 'Rekabet Gücü', Sen: selectedCohort.userCompetitiveness, Referans: selectedCohort.peerCompetitiveness },
+    { metric: 'AI Adaptasyon', Sen: selectedCohort.userAiAdaptation, Referans: selectedCohort.peerAiAdaptation },
+    { metric: 'Hedef Rol (%)', Sen: selectedCohort.userTargetProb, Referans: selectedCohort.peerTargetProb },
   ];
 
   const handleSave = () => {
     onSaveSnapshot();
-    setSavedFeedback(true);
-    window.setTimeout(() => setSavedFeedback(false), 2200);
+    setSavedNotice(true);
+    window.setTimeout(() => setSavedNotice(false), 2200);
   };
 
   const futureRows = [
     { label: 'İstihdam Potansiyeli (5–10 Yıl)', value: stats.futureSubscores.employmentPotential },
     { label: 'Maaş Gelişim Potansiyeli', value: stats.futureSubscores.salaryGrowthPotential },
     { label: 'AI Karşısında Dayanıklılık', value: stats.futureSubscores.aiResilience },
-    { label: 'Sektörel Büyüme Eğilimi', value: stats.futureSubscores.sectorGrowth },
+    { label: 'Sektörel Büyüme Hızı', value: stats.futureSubscores.sectorGrowth },
     { label: 'Yeni İş Alanı Oluşturma İhtimali', value: stats.futureSubscores.newRoleCreationPotential },
   ];
 
   return (
     <div className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
       {/* ================================================================ */}
-      {/* TOP CONTEXT STRIP                                                */}
+      {/* TOP CONTEXT HEADER                                               */}
       {/* ================================================================ */}
       <div className="flex flex-col justify-between gap-4 rounded-md border border-[#222630] bg-[#101216] p-4 sm:flex-row sm:items-center">
         <div>
@@ -117,30 +104,29 @@ export function AnalyticalDashboard({
             <span className="rounded border border-[#2A2F3A] bg-[#0B0C10] px-2 py-0.5 text-zinc-200">
               {stageMeta.label}
             </span>
-            <span>HEDEF PİYASA: {stats.macroContext.targetMarketLabel}</span>
+            <span>MEZUNİYET: {stats.estimatedGraduationYear}</span>
             <span>·</span>
             <span
               className={
-                stats.overallConfidence.level === 'Yüksek'
+                stats.confidence.level === 'Yüksek'
                   ? 'text-emerald-400'
-                  : stats.overallConfidence.level === 'Orta'
+                  : stats.confidence.level === 'Orta'
                     ? 'text-amber-400'
                     : 'text-red-400'
               }
             >
-              GÜVEN: {stats.overallConfidence.level} (%{stats.overallConfidence.score} · ±
-              {stats.overallConfidence.marginOfError}p)
+              GÜVEN: {stats.confidence.level} (%{stats.confidence.score} · ±{stats.confidence.marginOfError}p)
             </span>
             <span>·</span>
-            <span>VERİ: {stats.overallConfidence.dataDate}</span>
+            <span>VERİ: {stats.confidence.dataDate}</span>
           </div>
 
           <h1 className="mt-2 text-lg font-semibold text-zinc-50 sm:text-xl">
-            {prof.label}
+            {stats.matchedProfessionName}
           </h1>
           <p className="mt-0.5 text-xs text-zinc-400">
             {profile.universityName.trim() ? `${profile.universityName} · ` : ''}
-            {dept.label} · {sector.name}
+            {stats.matchedDepartmentName} · Birincil Sektör: {stats.primarySectorName}
           </p>
         </div>
 
@@ -148,9 +134,9 @@ export function AnalyticalDashboard({
           <button
             type="button"
             onClick={handleSave}
-            className="inline-flex items-center gap-1.5 rounded border border-[#2A2F3A] bg-[#14171E] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-500"
+            className="inline-flex items-center gap-1.5 rounded border border-[#2A2F3A] bg-[#14171E] px-3 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-500"
           >
-            {savedFeedback ? (
+            {savedNotice ? (
               <>
                 <BookmarkCheck className="h-3.5 w-3.5 text-emerald-400" />
                 <span className="text-emerald-300">Geçmişe Kaydedildi</span>
@@ -166,7 +152,7 @@ export function AnalyticalDashboard({
           <button
             type="button"
             onClick={onEditProfile}
-            className="inline-flex items-center gap-1.5 rounded bg-zinc-100 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-white"
+            className="inline-flex items-center gap-1.5 rounded bg-zinc-100 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-white"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
             <span>Profili Güncelle</span>
@@ -175,173 +161,207 @@ export function AnalyticalDashboard({
       </div>
 
       {/* ================================================================ */}
-      {/* 5 PRIMARY KPI STRIP (Bloomberg / Linear hairline grid)           */}
+      {/* 8 PRIMARY KPI GRID (2x4 BLOOMBERG/LINEAR HAIRLINE MATRIX)        */}
       {/* ================================================================ */}
-      <div className="grid grid-cols-1 divide-y divide-[#222630] rounded-md border border-[#222630] bg-[#101216] sm:grid-cols-2 sm:divide-x lg:grid-cols-5 lg:divide-y-0">
-        {/* 1. İş Bulma Olasılığı */}
+      <div className="grid grid-cols-1 divide-y divide-[#222630] rounded-md border border-[#222630] bg-[#101216] sm:grid-cols-2 sm:divide-x lg:grid-cols-4">
+        {/* KPI 1: Genel İş Bulma Olasılığı */}
         <button
           type="button"
-          onClick={() => setAttrTab('placement')}
-          className={`flex flex-col justify-between border-t-2 p-4 text-left transition-colors hover:bg-[#14171E] ${
-            attrTab === 'placement' ? 'border-t-zinc-100 bg-[#13161D]' : 'border-t-transparent'
-          }`}
+          onClick={() => setAttrTab('targetPlacement')}
+          className="flex flex-col justify-between p-4 text-left transition-colors hover:bg-[#14171E]"
         >
           <div>
-            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase tracking-wider text-zinc-400">
-              <span>İŞ BULMA OLASILIĞI</span>
-              <span>±{stats.overallConfidence.marginOfError}p</span>
+            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase text-zinc-400">
+              <span>GENEL İŞ BULMA ({stats.estimatedGraduationYear})</span>
+              <span>±{stats.confidence.marginOfError}p</span>
             </div>
-            <div className="mt-2 flex items-baseline gap-2">
-              <span
-                className={`font-mono-num text-2xl font-bold ${semanticScoreColor(
-                  stats.postGraduationPlacementPercent ?? stats.jobPlacement6MonthPercent,
-                )}`}
-              >
-                %{stats.postGraduationPlacementPercent ?? stats.jobPlacement6MonthPercent}
-              </span>
-              <span className="font-mono-num text-[11px] text-zinc-400">
-                {stats.isStudent ? 'Mezuniyet' : '6 Ay'}
-              </span>
+            <div className={`mt-2 font-mono-num text-2xl font-bold ${scoreColor(stats.generalPlacementProbPercent)}`}>
+              %{stats.generalPlacementProbPercent}
             </div>
-            {stats.isStudent && (
-              <div className="mt-1 font-mono-num text-[11px] text-zinc-400">
-                6 Aylık Pencere: <span className="text-zinc-200">%{stats.jobPlacement6MonthPercent}</span>
-              </div>
-            )}
           </div>
-          <p className="mt-3 text-[11px] leading-snug text-zinc-500">
-            {stats.isStudent
-              ? 'Mezuniyet sonrası yerleşme olasılığı ve aktif sınıf döneminde 6 aylık erişim.'
-              : 'Önümüzdeki 6 ay içinde hedef piyasada işe yerleşme istatistiksel tahmini.'}
+          <p className="mt-2.5 text-[11px] leading-snug text-zinc-500">
+            Mezuniyet sonrası 6 ayda herhangi bir uygun pozisyonda işe girme olasılığı (Baz senaryo).
           </p>
         </button>
 
-        {/* 2. AI Otomasyon Riski */}
+        {/* KPI 2: Hedef Pozisyonda İşe Girme */}
+        <button
+          type="button"
+          onClick={() => setAttrTab('targetPlacement')}
+          className={`flex flex-col justify-between border-t-2 p-4 text-left transition-colors hover:bg-[#14171E] ${
+            attrTab === 'targetPlacement' ? 'border-t-zinc-100 bg-[#13161D]' : 'border-t-transparent'
+          }`}
+        >
+          <div>
+            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase text-zinc-400">
+              <span>HEDEF POZİSYONDA İŞE GİRME</span>
+              <span>6 AY</span>
+            </div>
+            <div className={`mt-2 font-mono-num text-2xl font-bold ${scoreColor(stats.targetRolePlacementProbPercent)}`}>
+              %{stats.targetRolePlacementProbPercent}
+            </div>
+          </div>
+          <p className="mt-2.5 text-[11px] leading-snug text-zinc-500">
+            Doğrudan hedeflediğin spesifik rol kategorisinde işe girme olasılığı (seçicilik dahil).
+          </p>
+        </button>
+
+        {/* KPI 3: Beklentileri Karşılayan İş */}
+        <button
+          type="button"
+          onClick={() => setAttrTab('expectationAlignment')}
+          className={`flex flex-col justify-between border-t-2 p-4 text-left transition-colors hover:bg-[#14171E] ${
+            attrTab === 'expectationAlignment' ? 'border-t-zinc-100 bg-[#13161D]' : 'border-t-transparent'
+          }`}
+        >
+          <div>
+            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase text-zinc-400">
+              <span>BEKLENTİYİ KARŞILAYAN İŞ</span>
+              <span>UYUM: {stats.expectationRealismScore}/100</span>
+            </div>
+            <div className={`mt-2 font-mono-num text-2xl font-bold ${scoreColor(stats.expectationMetProbPercent)}`}>
+              %{stats.expectationMetProbPercent}
+            </div>
+          </div>
+          <p className="mt-2.5 text-[11px] leading-snug text-zinc-500">
+            Maaş beklentisi, şirket büyüklüğü kısıtı ve çalışma koşulunla örtüşen teklif olasılığı.
+          </p>
+        </button>
+
+        {/* KPI 4: Tahmini İş Arama Süresi (Survival) */}
+        <button
+          type="button"
+          onClick={() => setAttrTab('targetPlacement')}
+          className="flex flex-col justify-between p-4 text-left transition-colors hover:bg-[#14171E]"
+        >
+          <div>
+            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase text-zinc-400">
+              <span>TAHMİNİ İŞ ARAMA SÜRESİ</span>
+              <span>SURVIVAL</span>
+            </div>
+            <div className="mt-2 flex items-baseline gap-1.5 font-mono-num">
+              <span className="text-2xl font-bold text-zinc-100">
+                {stats.estimatedSearchMonthsRange[0]}–{stats.estimatedSearchMonthsRange[1]}
+              </span>
+              <span className="text-xs text-zinc-400">ay</span>
+            </div>
+          </div>
+          <p className="mt-2.5 text-[11px] leading-snug text-zinc-500">
+            Exponential Hazard modeline göre medyan yerleşme süresi: ~{stats.estimatedSearchMonthsMedian} ay.
+          </p>
+        </button>
+
+        {/* KPI 5: AI Otomasyon Riski */}
         <button
           type="button"
           onClick={() => setAttrTab('aiAdaptation')}
-          className="flex flex-col justify-between border-t-2 border-t-transparent p-4 text-left transition-colors hover:bg-[#14171E]"
+          className="flex flex-col justify-between border-t border-[#222630] p-4 text-left transition-colors hover:bg-[#14171E]"
         >
           <div>
-            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase tracking-wider text-zinc-400">
+            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase text-zinc-400">
               <span>AI OTOMASYON RİSKİ</span>
-              <span>ILO / OECD</span>
+              <span>DÖNÜŞÜM: %{stats.aiTransformationRiskPercent}</span>
             </div>
-            <div className="mt-2 flex items-baseline gap-2">
-              <span
-                className={`font-mono-num text-2xl font-bold ${semanticScoreColor(
-                  stats.aiAutomationRiskPercent,
-                  true,
-                )}`}
-              >
-                %{stats.aiAutomationRiskPercent}
-              </span>
-              <span className="font-mono-num text-[11px] text-zinc-500">
-                Dönüşüm: %{stats.aiTransformationRiskPercent}
-              </span>
+            <div className={`mt-2 font-mono-num text-2xl font-bold ${scoreColor(stats.aiAutomationRiskPercent, true)}`}>
+              %{stats.aiAutomationRiskPercent}
             </div>
           </div>
-          <p className="mt-3 text-[11px] leading-snug text-zinc-500">
-            Meslekteki görevlerin doğrudan AI tarafından otomatikleştirilebilme payı (yok olma değil).
+          <p className="mt-2.5 text-[11px] leading-snug text-zinc-500">
+            Görev otomasyon payı (ILO/OECD). AI Fırsat Skoru: {stats.aiOpportunityScore}/100.
           </p>
         </button>
 
-        {/* 3. AI Adaptasyon Skoru */}
+        {/* KPI 6: AI Adaptasyon Skoru */}
         <button
           type="button"
           onClick={() => setAttrTab('aiAdaptation')}
-          className={`flex flex-col justify-between border-t-2 p-4 text-left transition-colors hover:bg-[#14171E] ${
-            attrTab === 'aiAdaptation' ? 'border-t-zinc-100 bg-[#13161D]' : 'border-t-transparent'
+          className={`flex flex-col justify-between border-t p-4 text-left transition-colors hover:bg-[#14171E] ${
+            attrTab === 'aiAdaptation' ? 'border-t-zinc-100 bg-[#13161D]' : 'border-t-[#222630]'
           }`}
         >
           <div>
-            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase tracking-wider text-zinc-400">
-              <span>AI ADAPTASYON</span>
+            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase text-zinc-400">
+              <span>AI ADAPTASYON SKORU</span>
               <span>{stats.aiAdaptationTier}</span>
             </div>
-            <div className="mt-2 flex items-baseline gap-1.5">
-              <span
-                className={`font-mono-num text-2xl font-bold ${semanticScoreColor(
-                  stats.aiAdaptationScore,
-                )}`}
-              >
+            <div className="mt-2 flex items-baseline gap-1 font-mono-num">
+              <span className={`text-2xl font-bold ${scoreColor(stats.aiAdaptationScore)}`}>
                 {stats.aiAdaptationScore}
               </span>
-              <span className="font-mono-num text-xs text-zinc-500">/100</span>
+              <span className="text-xs text-zinc-500">/100</span>
             </div>
           </div>
-          <p className="mt-3 text-[11px] leading-snug text-zinc-500">
-            Pasif soru-cevap değil; iş üretimi, otomasyon ve AI proje geliştirme kapasiteniz.
+          <p className="mt-2.5 text-[11px] leading-snug text-zinc-500">
+            Kullanım sıklığı değil; mesleğe özgü üretim, otomasyon ve proje kapasitesi.
           </p>
         </button>
 
-        {/* 4. Rekabet Gücü */}
+        {/* KPI 7: Rekabet Gücü */}
         <button
           type="button"
           onClick={() => setAttrTab('competitiveness')}
-          className={`flex flex-col justify-between border-t-2 p-4 text-left transition-colors hover:bg-[#14171E] ${
-            attrTab === 'competitiveness' ? 'border-t-zinc-100 bg-[#13161D]' : 'border-t-transparent'
+          className={`flex flex-col justify-between border-t p-4 text-left transition-colors hover:bg-[#14171E] ${
+            attrTab === 'competitiveness' ? 'border-t-zinc-100 bg-[#13161D]' : 'border-t-[#222630]'
           }`}
         >
           <div>
-            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase tracking-wider text-zinc-400">
+            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase text-zinc-400">
               <span>REKABET GÜCÜ</span>
               <span>{stats.competitivenessBand}</span>
             </div>
-            <div className="mt-2 flex items-baseline gap-1.5">
-              <span
-                className={`font-mono-num text-2xl font-bold ${semanticScoreColor(
-                  stats.competitivenessScore,
-                )}`}
-              >
+            <div className="mt-2 flex items-baseline gap-1 font-mono-num">
+              <span className={`text-2xl font-bold ${scoreColor(stats.competitivenessScore)}`}>
                 {stats.competitivenessScore}
               </span>
-              <span className="font-mono-num text-xs text-zinc-500">/100</span>
+              <span className="text-xs text-zinc-500">/100</span>
             </div>
           </div>
-          <p className="mt-3 text-[11px] leading-snug text-zinc-500">
-            Sınıf seviyenize göre kalibre akademik güç, teknik beceri, dil, staj, proje ve AI dengesi.
+          <p className="mt-2.5 text-[11px] leading-snug text-zinc-500">
+            Alan yetkinliği ({stats.domainReadinessScore}/100), GPA, dil, staj ve AI adaptasyon bileşimi.
           </p>
         </button>
 
-        {/* 5. Mesleki Gelecek Skoru */}
+        {/* KPI 8: Mesleki Gelecek Skoru */}
         <button
           type="button"
-          onClick={() => setAttrTab('careerFuture')}
-          className={`flex flex-col justify-between border-t-2 p-4 text-left transition-colors hover:bg-[#14171E] ${
-            attrTab === 'careerFuture' ? 'border-t-zinc-100 bg-[#13161D]' : 'border-t-transparent'
+          onClick={() => setAttrTab('domainReadiness')}
+          className={`flex flex-col justify-between border-t p-4 text-left transition-colors hover:bg-[#14171E] ${
+            attrTab === 'domainReadiness' ? 'border-t-zinc-100 bg-[#13161D]' : 'border-t-[#222630]'
           }`}
         >
           <div>
-            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase tracking-wider text-zinc-400">
+            <div className="flex items-center justify-between font-mono-num text-[10px] uppercase text-zinc-400">
               <span>MESLEKİ GELECEK (5–10Y)</span>
-              <span>WEF 2025</span>
+              <span>{stats.careerFutureBand}</span>
             </div>
-            <div className="mt-2 flex items-baseline gap-1.5">
-              <span
-                className={`font-mono-num text-2xl font-bold ${semanticScoreColor(
-                  stats.careerFutureScore,
-                )}`}
-              >
+            <div className="mt-2 flex items-baseline gap-1 font-mono-num">
+              <span className={`text-2xl font-bold ${scoreColor(stats.careerFutureScore)}`}>
                 {stats.careerFutureScore}
               </span>
-              <span className="font-mono-num text-xs text-zinc-500">/100</span>
+              <span className="text-xs text-zinc-500">/100</span>
             </div>
           </div>
-          <p className="mt-3 text-[11px] leading-snug text-zinc-500">
-            5–10 yılda istihdam, maaş gelişimi, AI dayanıklılığı ve yeni rol oluşturma potansiyeli.
+          <p className="mt-2.5 text-[11px] leading-snug text-zinc-500">
+            İstihdam, reel maaş büyümesi, AI dayanıklılığı ve yeni rol oluşturma potansiyeli.
           </p>
         </button>
       </div>
 
-      {/* Executive Summary & Targeted Diagnostic Alerts */}
+      {/* Diagnostic Notices */}
       <div className="space-y-2.5">
         <div className="rounded-md border border-[#222630] bg-[#101216] px-4 py-3 text-xs leading-relaxed text-zinc-300">
-          <span className="font-mono-num mr-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-            ÖZET DEĞERLENDİRME
+          <span className="mr-2 font-mono-num text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+            GERÇEKÇİ KONUM ÖZETİ
           </span>
-          {interp.executiveSummary}
+          {interp.directRealityAssessment}
         </div>
+
+        {interp.crossFieldBridgeNote && (
+          <div className="flex items-start gap-2.5 rounded-md border border-[#2A2F3A] border-l-2 border-l-zinc-300 bg-[#101216] px-4 py-3 text-xs leading-relaxed text-zinc-300">
+            <GitBranch className="mt-0.5 h-4 w-4 shrink-0 text-zinc-300" />
+            <span>{interp.crossFieldBridgeNote}</span>
+          </div>
+        )}
 
         {interp.passiveAiWarning && (
           <div className="flex items-start gap-2.5 rounded-md border border-amber-500/30 border-l-2 border-l-amber-400 bg-[#14120E] px-4 py-3 text-xs leading-relaxed text-amber-200">
@@ -350,50 +370,135 @@ export function AnalyticalDashboard({
           </div>
         )}
 
-        {interp.abroadReadinessNote && (
-          <div className="flex items-start gap-2.5 rounded-md border border-[#2A2F3A] border-l-2 border-l-zinc-400 bg-[#101216] px-4 py-3 text-xs leading-relaxed text-zinc-300">
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-zinc-400" />
-            <span>{interp.abroadReadinessNote}</span>
+        {interp.expectationRealityFindings.length > 0 && (
+          <div className="rounded-md border border-red-500/25 border-l-2 border-l-red-400 bg-[#150F10] px-4 py-3 text-xs leading-relaxed text-red-200">
+            <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-red-300">
+              BEKLENTİ – PİYASA GERÇEKÇİLİĞİ BULGULARI
+            </div>
+            <ul className="mt-1.5 space-y-1">
+              {interp.expectationRealityFindings.map((f, i) => (
+                <li key={i}>• {f}</li>
+              ))}
+            </ul>
           </div>
         )}
       </div>
 
       {/* ================================================================ */}
-      {/* MAIN ANALYTICAL SPLIT: FACTOR ATTRIBUTION + 3x AI & 5-10Y MATRIX */}
+      {/* 3-SCENARIO × 3-TIME-HORIZON PROJECTION MATRIX (SECTION 7 & 9)    */}
+      {/* ================================================================ */}
+      <section className="rounded-md border border-[#222630] bg-[#101216]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222630] px-4 py-3">
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Mezuniyet Yılı ({stats.estimatedGraduationYear}) ve 3 Senaryolu Projeksiyon Matrisi
+            </h2>
+            <p className="text-[11px] text-zinc-500">
+              Bugünkü konum ({stats.currentYear}), mezuniyet dönemi ({stats.estimatedGraduationYear}) ve mezuniyet + 3–5 yıl ({stats.estimatedGraduationYear + 4}) karşılaştırması
+            </p>
+          </div>
+          <span className="font-mono-num text-[10px] text-zinc-400">
+            BELİRSİZLİK BANDI: ±{stats.confidence.marginOfError} PUAN
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-[#222630] bg-[#0B0C10] font-mono-num text-[10px] uppercase text-zinc-500">
+              <tr>
+                <th className="px-4 py-2.5 font-medium">Senaryo</th>
+                <th className="px-4 py-2.5 font-medium">Bugün ({stats.currentYear})</th>
+                <th className="px-4 py-2.5 font-medium">Mezuniyet · Genel</th>
+                <th className="px-4 py-2.5 font-medium">Mezuniyet · Hedef Rol</th>
+                <th className="px-4 py-2.5 font-medium">Beklentiye Uygun</th>
+                <th className="px-4 py-2.5 font-medium">Arama Süresi</th>
+                <th className="px-4 py-2.5 font-medium">Mezuniyet +3–5Y</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1C1F27]">
+              {stats.scenarios.map((sc) => {
+                const isBase = sc.id === 'baz';
+                return (
+                  <tr key={sc.id} className={isBase ? 'bg-[#14171E]' : ''}>
+                    <td className="px-4 py-3 font-semibold text-zinc-100">
+                      {sc.label}
+                      {isBase && (
+                        <span className="ml-2 rounded border border-zinc-600 px-1.5 py-0.5 font-mono-num text-[9px] text-zinc-300">
+                          ANA
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 font-mono-num text-zinc-300">%{sc.todayGeneralProb}</td>
+                    <td className="px-4 py-3 font-mono-num font-semibold text-zinc-100">
+                      %{sc.graduationGeneralProb}
+                    </td>
+                    <td className={`px-4 py-3 font-mono-num font-semibold ${scoreColor(sc.graduationTargetRoleProb)}`}>
+                      %{sc.graduationTargetRoleProb}
+                    </td>
+                    <td className={`px-4 py-3 font-mono-num ${scoreColor(sc.graduationExpectationMetProb)}`}>
+                      %{sc.graduationExpectationMetProb}
+                    </td>
+                    <td className="px-4 py-3 font-mono-num text-zinc-300">
+                      {sc.estimatedSearchMonthsMin}–{sc.estimatedSearchMonthsMax} ay
+                    </td>
+                    <td className="px-4 py-3 font-mono-num text-zinc-200">{sc.postGrad3to5YScore}/100</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Transparent Scenario Assumptions */}
+        <div className="grid grid-cols-1 divide-y divide-[#1D2028] border-t border-[#222630] bg-[#0B0C10] md:grid-cols-3 md:divide-x md:divide-y-0">
+          {stats.scenarios.map((sc) => (
+            <div key={sc.id} className="p-3.5 text-[11px]">
+              <div className="font-mono-num text-[10px] font-semibold uppercase text-zinc-400">
+                {sc.label} Varsayımları
+              </div>
+              <ul className="mt-1.5 space-y-1 text-zinc-400">
+                {sc.assumptions.map((a, idx) => (
+                  <li key={idx}>• {a}</li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* ================================================================ */}
+      {/* FACTOR ATTRIBUTION + 3x AI IMPACT & 5-10Y BREAKDOWN              */}
       {/* ================================================================ */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Left: Explainable Factor Attribution */}
         <div className="rounded-md border border-[#222630] bg-[#101216] lg:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222630] px-4 py-3">
             <div>
               <h2 className="text-sm font-semibold text-zinc-100">
-                Puan Kaynakları ve Faktör Ayrıştırması
+                Faktör Ayrıştırması (Puanlar Nereden Geliyor?)
               </h2>
               <p className="text-[11px] text-zinc-500">
-                Her metriğin hangi verilerden ve hangi ağırlıklarla üretildiğini inceleyin
+                Her metriğin alt ağırlıklarını ve piyasa dayanağını incele
               </p>
             </div>
-
-            <div className="flex items-center gap-1 rounded border border-[#222630] bg-[#090A0D] p-0.5">
+            <div className="flex flex-wrap gap-1 rounded border border-[#222630] bg-[#090A0D] p-0.5">
               {(
                 [
+                  { id: 'targetPlacement', label: 'Hedef İş' },
+                  { id: 'expectationAlignment', label: 'Beklenti' },
+                  { id: 'domainReadiness', label: 'Alan Soruları' },
                   { id: 'competitiveness', label: 'Rekabet' },
-                  { id: 'placement', label: 'İş Bulma' },
                   { id: 'aiAdaptation', label: 'AI Adapt.' },
-                  { id: 'careerFuture', label: '5–10 Yıl' },
                 ] as { id: AttributionTab; label: string }[]
-              ).map((tab) => (
+              ).map((t) => (
                 <button
-                  key={tab.id}
+                  key={t.id}
                   type="button"
-                  onClick={() => setAttrTab(tab.id)}
-                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                    attrTab === tab.id
-                      ? 'bg-zinc-800 text-zinc-100'
-                      : 'text-zinc-500 hover:text-zinc-300'
+                  onClick={() => setAttrTab(t.id)}
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                    attrTab === t.id ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'
                   }`}
                 >
-                  {tab.label}
+                  {t.label}
                 </button>
               ))}
             </div>
@@ -402,9 +507,9 @@ export function AnalyticalDashboard({
           <div className="divide-y divide-[#1C1F27]">
             {activeAttributions.map((item) => {
               const positive = item.delta >= 0;
-              const barPct = Math.min(100, Math.max(8, Math.abs(item.delta) * 5));
+              const widthPct = Math.min(100, Math.max(8, Math.abs(item.delta) * 4.5));
               return (
-                <div key={item.id} className="px-4 py-3.5">
+                <div key={item.id} className="px-4 py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-medium text-zinc-100">{item.label}</span>
@@ -414,131 +519,95 @@ export function AnalyticalDashboard({
                     </div>
                     <span
                       className={`font-mono-num text-xs font-semibold ${
-                        item.delta > 0.5
-                          ? 'text-emerald-400'
-                          : item.delta < -0.5
-                            ? 'text-red-400'
-                            : 'text-zinc-400'
+                        item.delta > 0.5 ? 'text-emerald-400' : item.delta < -0.5 ? 'text-red-400' : 'text-zinc-400'
                       }`}
                     >
                       {item.displayDelta}
                     </span>
                   </div>
-
-                  <div className="mt-2 h-1.5 w-full bg-[#191C24]">
+                  <div className="mt-1.5 h-1.5 w-full bg-[#191C24]">
                     <div
-                      className={`h-full ${
-                        positive ? 'bg-emerald-500/80' : 'bg-red-500/80'
-                      }`}
-                      style={{ width: `${barPct}%` }}
+                      className={`h-full ${positive ? 'bg-emerald-500/80' : 'bg-red-500/80'}`}
+                      style={{ width: `${widthPct}%` }}
                     />
                   </div>
-
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-400">
-                    {item.explanation}
-                  </p>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-400">{item.explanation}</p>
                 </div>
               );
             })}
           </div>
-
-          {/* GPA Calibration Footnote */}
-          <div className="border-t border-[#222630] bg-[#0B0C10] px-4 py-2.5 text-[11px] text-zinc-400">
-            <strong className="text-zinc-300">Akademik Kalibrasyon:</strong> {interp.gpaCalibrationNote}
-          </div>
         </div>
 
-        {/* Right: 3-Part AI Impact Matrix + 5-10Y Structural Breakdown */}
+        {/* Right: 3x AI Matrix + 5-10Y */}
         <div className="space-y-6 lg:col-span-5">
-          {/* 3-Part AI Impact Panel */}
           <div className="rounded-md border border-[#222630] bg-[#101216] p-4">
             <div className="flex items-center justify-between border-b border-[#1D2028] pb-2.5">
               <h2 className="text-sm font-semibold text-zinc-100">
-                Yapay Zekâ Etki Ayrıştırması (3 Gösterge)
+                Yapay Zekâ Etki Matrisi (3 Gösterge)
               </h2>
-              <span className="font-mono-num text-[10px] text-zinc-500">ILO WP 140 · WEF</span>
+              <span className="font-mono-num text-[10px] text-zinc-500">ILO · OECD · WEF</span>
             </div>
 
-            <div className="mt-3.5 space-y-3.5">
+            <div className="mt-3.5 space-y-3">
               <div>
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-zinc-300">1. Görev Otomasyon Riski</span>
-                  <span
-                    className={`font-mono-num font-semibold ${semanticScoreColor(
-                      stats.aiAutomationRiskPercent,
-                      true,
-                    )}`}
-                  >
+                <div className="flex justify-between text-xs">
+                  <span className="text-zinc-300">A. Otomasyon Riski (Görev Payı)</span>
+                  <span className={`font-mono-num font-semibold ${scoreColor(stats.aiAutomationRiskPercent, true)}`}>
                     %{stats.aiAutomationRiskPercent}
                   </span>
                 </div>
-                <div className="mt-1.5 h-1.5 w-full bg-[#1C1F27]">
+                <div className="mt-1 h-1.5 w-full bg-[#1C1F27]">
                   <div
-                    className={`h-full ${semanticBarColor(stats.aiAutomationRiskPercent, true)}`}
+                    className={`h-full ${barColor(stats.aiAutomationRiskPercent, true)}`}
                     style={{ width: `${stats.aiAutomationRiskPercent}%` }}
                   />
                 </div>
               </div>
-
               <div>
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-zinc-300">2. Mesleki Dönüşüm Riski</span>
+                <div className="flex justify-between text-xs">
+                  <span className="text-zinc-300">B. Mesleki Dönüşüm Riski</span>
                   <span className="font-mono-num font-semibold text-amber-400">
                     %{stats.aiTransformationRiskPercent}
                   </span>
                 </div>
-                <div className="mt-1.5 h-1.5 w-full bg-[#1C1F27]">
-                  <div
-                    className="h-full bg-amber-500"
-                    style={{ width: `${stats.aiTransformationRiskPercent}%` }}
-                  />
+                <div className="mt-1 h-1.5 w-full bg-[#1C1F27]">
+                  <div className="h-full bg-amber-500" style={{ width: `${stats.aiTransformationRiskPercent}%` }} />
                 </div>
               </div>
-
               <div>
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-zinc-300">3. AI Verimlilik & Fırsat Skoru</span>
+                <div className="flex justify-between text-xs">
+                  <span className="text-zinc-300">C. AI Fırsat ve Verimlilik Skoru</span>
                   <span className="font-mono-num font-semibold text-emerald-400">
                     {stats.aiOpportunityScore}/100
                   </span>
                 </div>
-                <div className="mt-1.5 h-1.5 w-full bg-[#1C1F27]">
-                  <div
-                    className="h-full bg-emerald-500"
-                    style={{ width: `${stats.aiOpportunityScore}%` }}
-                  />
+                <div className="mt-1 h-1.5 w-full bg-[#1C1F27]">
+                  <div className="h-full bg-emerald-500" style={{ width: `${stats.aiOpportunityScore}%` }} />
                 </div>
               </div>
             </div>
 
-            <p className="mt-4 border-t border-[#1D2028] pt-3 text-xs leading-relaxed text-zinc-400">
-              {interp.aiStrategicVerdict}
+            <p className="mt-3.5 border-t border-[#1D2028] pt-3 text-xs leading-relaxed text-zinc-400">
+              {interp.aiDomainNarrative}
             </p>
           </div>
 
-          {/* 5-10 Year Career Future Subscores */}
           <div className="rounded-md border border-[#222630] bg-[#101216] p-4">
             <div className="flex items-center justify-between border-b border-[#1D2028] pb-2.5">
-              <h2 className="text-sm font-semibold text-zinc-100">
-                5–10 Yıllık Mesleki Gelecek Bileşenleri
-              </h2>
+              <h2 className="text-sm font-semibold text-zinc-100">5–10 Yıllık Mesleki Gelecek</h2>
               <span className="font-mono-num text-xs font-semibold text-zinc-200">
                 {stats.careerFutureScore}/100
               </span>
             </div>
-
-            <div className="mt-3 space-y-3">
+            <div className="mt-3 space-y-2.5">
               {futureRows.map((row) => (
                 <div key={row.label}>
-                  <div className="flex items-center justify-between text-xs">
+                  <div className="flex justify-between text-xs">
                     <span className="text-zinc-400">{row.label}</span>
                     <span className="font-mono-num font-medium text-zinc-200">{row.value}</span>
                   </div>
                   <div className="mt-1 h-1.5 w-full bg-[#1C1F27]">
-                    <div
-                      className={`h-full ${semanticBarColor(row.value)}`}
-                      style={{ width: `${row.value}%` }}
-                    />
+                    <div className={`h-full ${barColor(row.value)}`} style={{ width: `${row.value}%` }} />
                   </div>
                 </div>
               ))}
@@ -548,29 +617,26 @@ export function AnalyticalDashboard({
       </div>
 
       {/* ================================================================ */}
-      {/* PEER COMPARISON SYSTEM (4 COHORTS)                               */}
+      {/* 4-GROUP PEER COMPARISON SYSTEM                                   */}
       {/* ================================================================ */}
       <section className="rounded-md border border-[#222630] bg-[#101216]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222630] px-4 py-3">
           <div>
-            <h2 className="text-sm font-semibold text-zinc-100">
-              Akran ve Kohort Karşılaştırma Sistemi
-            </h2>
+            <h2 className="text-sm font-semibold text-zinc-100">Öğrenciler Arası Karşılaştırma</h2>
             <p className="text-[11px] text-zinc-500">
-              Aynı bölüm, sınıf, sektör ve genel üniversite profili benchmark karşılaştırması
+              Temsil edici mikro veri bulunmayan alanlarda tahmini makro referans veya sınırlı veri olarak işaretlenir
             </p>
           </div>
-
           <div className="flex flex-wrap gap-1">
             {stats.peerComparisons.map((cohort) => (
               <button
                 key={cohort.id}
                 type="button"
                 onClick={() => setSelectedCohortId(cohort.id)}
-                className={`rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`rounded border px-2.5 py-1 text-[11px] font-medium ${
                   selectedCohortId === cohort.id
                     ? 'border-zinc-400 bg-zinc-800 text-zinc-50'
-                    : 'border-[#222630] bg-[#0B0C10] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                    : 'border-[#222630] bg-[#0B0C10] text-zinc-400 hover:text-zinc-200'
                 }`}
               >
                 {cohort.label.replace('deki Öğrenciler', '').replace('deki Adaylar', '')}
@@ -580,51 +646,16 @@ export function AnalyticalDashboard({
         </div>
 
         <div className="grid grid-cols-1 gap-6 p-4 lg:grid-cols-12">
-          {/* Chart */}
           <div className="lg:col-span-7">
-            <div className="mb-2 flex items-center justify-between text-[11px]">
-              <span className="font-medium text-zinc-300">
-                {selectedCohort.label} — <span className="text-zinc-500">{selectedCohort.description}</span>
-              </span>
-              <div className="flex items-center gap-3 font-mono-num text-[10px]">
-                <span className="flex items-center gap-1.5 text-zinc-200">
-                  <span className="h-2 w-2 bg-zinc-100" /> Sen
-                </span>
-                <span className="flex items-center gap-1.5 text-zinc-500">
-                  <span className="h-2 w-2 bg-zinc-600" /> Kohort Medyanı
-                </span>
-              </div>
-            </div>
-
-            <div className="h-52 w-full">
+            <div className="h-48 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart
-                  data={cohortChartData}
-                  layout="vertical"
-                  margin={{ top: 6, right: 20, left: 10, bottom: 4 }}
-                  barGap={4}
-                >
+                <BarChart data={cohortChartData} layout="vertical" margin={{ top: 6, right: 20, left: 10, bottom: 4 }} barGap={4}>
                   <CartesianGrid strokeDasharray="2 3" stroke="#1E222B" horizontal={false} />
-                  <XAxis
-                    type="number"
-                    domain={[0, 100]}
-                    tick={{ fill: '#71717a', fontSize: 11, fontFamily: 'JetBrains Mono' }}
-                  />
-                  <YAxis
-                    type="category"
-                    dataKey="metric"
-                    width={118}
-                    tick={{ fill: '#d4d4d8', fontSize: 11 }}
-                  />
+                  <XAxis type="number" domain={[0, 100]} tick={{ fill: '#71717a', fontSize: 11, fontFamily: 'JetBrains Mono' }} />
+                  <YAxis type="category" dataKey="metric" width={110} tick={{ fill: '#d4d4d8', fontSize: 11 }} />
                   <Tooltip
                     cursor={{ fill: 'rgba(255,255,255,0.03)' }}
-                    contentStyle={{
-                      backgroundColor: '#090A0D',
-                      borderColor: '#27272a',
-                      borderRadius: '4px',
-                      fontSize: '12px',
-                      fontFamily: 'JetBrains Mono',
-                    }}
+                    contentStyle={{ backgroundColor: '#090A0D', borderColor: '#27272a', borderRadius: '4px', fontSize: '12px', fontFamily: 'JetBrains Mono' }}
                   />
                   <Bar dataKey="Sen" fill="#e4e4e7" barSize={12} radius={[0, 2, 2, 0]} />
                   <Bar dataKey="Referans" fill="#52525b" barSize={12} radius={[0, 2, 2, 0]} />
@@ -633,13 +664,10 @@ export function AnalyticalDashboard({
             </div>
           </div>
 
-          {/* Numerical Delta & Sufficiency Transparency */}
           <div className="flex flex-col justify-between rounded border border-[#222630] bg-[#0B0C10] p-4 lg:col-span-5">
             <div>
               <div className="flex items-center justify-between">
-                <span className="font-mono-num text-[10px] uppercase tracking-wider text-zinc-500">
-                  VERİ YETERLİLİĞİ
-                </span>
+                <span className="font-mono-num text-[10px] uppercase text-zinc-500">VERİ DURUMU</span>
                 <span
                   className={`rounded border px-2 py-0.5 font-mono-num text-[10px] font-semibold ${
                     selectedCohort.dataSufficiency === 'Sınırlı Veri'
@@ -651,7 +679,7 @@ export function AnalyticalDashboard({
                 </span>
               </div>
 
-              <div className="mt-4 grid grid-cols-2 gap-3 border-y border-[#1D2028] py-3">
+              <div className="mt-3 grid grid-cols-2 gap-3 border-y border-[#1D2028] py-3">
                 <div>
                   <div className="text-[11px] text-zinc-500">Rekabet Farkı</div>
                   <div
@@ -661,70 +689,70 @@ export function AnalyticalDashboard({
                         : 'text-red-400'
                     }`}
                   >
-                    {selectedCohort.userCompetitiveness - selectedCohort.peerCompetitiveness >= 0
-                      ? '+'
-                      : ''}
+                    {selectedCohort.userCompetitiveness - selectedCohort.peerCompetitiveness >= 0 ? '+' : ''}
                     {selectedCohort.userCompetitiveness - selectedCohort.peerCompetitiveness} puan
                   </div>
                 </div>
-
                 <div>
-                  <div className="text-[11px] text-zinc-500">Tahmini Yüzdelik Dilim</div>
+                  <div className="text-[11px] text-zinc-500">Tahmini Dilim</div>
                   <div className="mt-0.5 font-mono-num text-lg font-bold text-zinc-100">
                     {selectedCohort.percentileEstimate !== null
-                      ? `Üst %${Math.max(4, 100 - selectedCohort.percentileEstimate)}`
+                      ? `Üst %${Math.max(5, 100 - selectedCohort.percentileEstimate)}`
                       : 'Üretilmedi'}
                   </div>
                 </div>
               </div>
 
-              <p className="mt-3 text-xs leading-relaxed text-zinc-400">
-                {selectedCohort.basisNote}
-              </p>
+              <p className="mt-3 text-xs leading-relaxed text-zinc-400">{selectedCohort.basisNote}</p>
             </div>
-
-            <p className="mt-4 border-t border-[#1D2028] pt-2.5 text-[11px] text-zinc-500">
-              Şeffaflık Notu: Karşılaştırmalar canlı özel öğrenci veri tabanı yerine TÜİK/YÖK/İŞKUR
-              makro dağılımlarından kalibre edilmiş tahmini benchmark değerleridir.
-            </p>
           </div>
         </div>
       </section>
 
       {/* ================================================================ */}
-      {/* PERSONALIZED DEVELOPMENT ROADMAP (6 PRIORITIZED MODULES)         */}
+      {/* 7-SECTION PERSONALIZED DEVELOPMENT & ADVICE ENGINE (SECTION 10)  */}
       {/* ================================================================ */}
       <section className="space-y-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <div>
             <h2 className="text-base font-semibold text-zinc-50">
-              Önceliklendirilmiş Kişisel Gelişim Yol Haritası
+              Kişisel Gelişim Planı ve Kariyer Beklenti Tavsiyeleri
             </h2>
             <p className="text-xs text-zinc-400">
-              Yorumlama katmanı tarafından profil eksikleriniz, ilgi alanlarınız ve hedef rolünüzden türetildi
+              Motivasyon klişeleri değil; eksiklerin, hedef rolün ve beklenti uyumundan türetilmiş somut adımlar
             </p>
           </div>
-          <span className="font-mono-num text-[10px] uppercase text-zinc-500">
-            KATMAN: YORUMLAMA & EYLEM PLANI
-          </span>
+          <span className="font-mono-num text-[10px] uppercase text-zinc-500">YORUMLAMA KATMANI</span>
         </div>
 
-        {/* Row 1: İlk 3 Ay Beceriler & Teknik Yetkinlikler */}
+        {/* Expectation Adjustments Callout */}
+        <div className="rounded-md border border-[#222630] bg-[#101216] p-4">
+          <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-amber-400">
+            00 · KARİYER BEKLENTİLERİNDE DEĞİŞTİRMEN GEREKEN NOKTALAR
+          </div>
+          <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-zinc-300">
+            {interp.roadmap.expectationAdjustments.map((adj, idx) => (
+              <li key={idx} className="flex items-start gap-2">
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>{adj}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-md border border-[#222630] bg-[#101216] p-4">
-            <div className="font-mono-num text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              01 · İLK 3 AYDA ÖĞRENİLMESİ GEREKEN BECERİLER
+            <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              01 · İLK 3 AYDA GELİŞTİRMEN GEREKEN BECERİLER
             </div>
             <div className="mt-3 divide-y divide-[#1C1F27]">
               {interp.roadmap.first3MonthsSkills.map((item, idx) => (
                 <div key={idx} className="py-3 first:pt-0 last:pb-0">
                   <div className="flex items-start justify-between gap-2">
                     <h3 className="text-xs font-semibold text-zinc-100">{item.title}</h3>
-                    <span className="shrink-0 font-mono-num text-[10px] text-amber-400">
-                      {item.priority}
-                    </span>
+                    <span className="shrink-0 font-mono-num text-[10px] text-amber-400">{item.priority}</span>
                   </div>
-                  <p className="mt-1 text-xs leading-relaxed text-zinc-400">{item.rationale}</p>
+                  <p className="mt-1 text-xs text-zinc-400">{item.rationale}</p>
                   <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-emerald-400">
                     <Check className="h-3 w-3 shrink-0" />
                     <span>Çıktı: {item.measurableOutput}</span>
@@ -735,49 +763,43 @@ export function AnalyticalDashboard({
           </div>
 
           <div className="rounded-md border border-[#222630] bg-[#101216] p-4">
-            <div className="font-mono-num text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              02 · GELİŞTİRİLMESİ GEREKEN TEKNİK YETKİNLİKLER
+            <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              02 · ÖĞRENMEN GEREKEN TEKNİK KONULAR
             </div>
             <div className="mt-3 divide-y divide-[#1C1F27]">
-              {interp.roadmap.technicalUpgrades.map((item, idx) => (
+              {interp.roadmap.technicalTopics.map((item, idx) => (
                 <div key={idx} className="py-3 first:pt-0 last:pb-0">
                   <div className="flex items-start justify-between gap-2">
                     <h3 className="text-xs font-semibold text-zinc-100">{item.title}</h3>
-                    <span className="shrink-0 font-mono-num text-[10px] text-zinc-400">
-                      {item.priority}
-                    </span>
+                    <span className="shrink-0 font-mono-num text-[10px] text-zinc-400">{item.priority}</span>
                   </div>
-                  <p className="mt-1 text-xs leading-relaxed text-zinc-400">{item.rationale}</p>
-                  <div className="mt-1.5 text-[11px] text-zinc-500">
-                    Kanıt: {item.measurableOutput}
-                  </div>
+                  <p className="mt-1 text-xs text-zinc-400">{item.rationale}</p>
                 </div>
               ))}
             </div>
           </div>
         </div>
 
-        {/* Row 2: Kullanılması Gereken AI Araçları & Yapılabilecek Projeler */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-md border border-[#222630] bg-[#101216] p-4">
-            <div className="font-mono-num text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              03 · KULLANMANIZ GEREKEN AI ARAÇLARI ({prof.label.split('/')[0].trim().toUpperCase()})
+            <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              03 · KULLANMAN GEREKEN MESLEĞE ÖZGÜ AI ARAÇLARI
             </div>
             <div className="mt-3 overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-[#222630] font-mono-num text-[10px] uppercase text-zinc-500">
                   <tr>
-                    <th className="pb-2 pr-3 font-medium">Araç / Yığın</th>
-                    <th className="pb-2 pr-3 font-medium">Uygulama Alanı</th>
-                    <th className="pb-2 font-medium">Hedef Beceri</th>
+                    <th className="pb-2 pr-3 font-medium">Araç</th>
+                    <th className="pb-2 pr-3 font-medium">Kullanım</th>
+                    <th className="pb-2 font-medium">Etki</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#1C1F27]">
-                  {interp.roadmap.recommendedAiTools.map((t, idx) => (
+                  {interp.roadmap.aiToolsForRole.map((t, idx) => (
                     <tr key={idx}>
                       <td className="py-2.5 pr-3 font-medium text-zinc-100">{t.tool}</td>
                       <td className="py-2.5 pr-3 text-zinc-400">{t.useCase}</td>
-                      <td className="py-2.5 text-zinc-300">{t.targetSkill}</td>
+                      <td className="py-2.5 text-zinc-300">{t.domainRelevance}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -786,16 +808,16 @@ export function AnalyticalDashboard({
           </div>
 
           <div className="rounded-md border border-[#222630] bg-[#101216] p-4">
-            <div className="font-mono-num text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              04 · PORTFÖY DEĞERİ YÜKSEK PROJE ÖNERİLERİ
+            <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              04 · GELİŞTİREBİLECEĞİN SOMUT PROJELER
             </div>
             <div className="mt-3 divide-y divide-[#1C1F27]">
               {interp.roadmap.concreteProjects.map((proj, idx) => (
                 <div key={idx} className="py-3 first:pt-0 last:pb-0">
                   <h3 className="text-xs font-semibold text-zinc-100">{proj.title}</h3>
-                  <p className="mt-1 text-xs leading-relaxed text-zinc-400">{proj.scope}</p>
-                  <div className="mt-1.5 font-mono-num text-[11px] text-zinc-300">
-                    Sinyal: {proj.portfolioSignal}
+                  <p className="mt-1 text-xs text-zinc-400">{proj.scope}</p>
+                  <div className="mt-1 font-mono-num text-[11px] text-zinc-300">
+                    Portföy Sinyali: {proj.portfolioSignal}
                   </div>
                 </div>
               ))}
@@ -803,39 +825,38 @@ export function AnalyticalDashboard({
           </div>
         </div>
 
-        {/* Row 3: Staj Alanları & Mezuniyet Öncesi Hedefler */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-md border border-[#222630] bg-[#101216] p-4">
-            <div className="font-mono-num text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              05 · BAŞVURULABİLECEK STAJ & ERKEN KARİYER ALANLARI
+            <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              05 · BAŞVURABİLECEĞİN STAJ & GİRİŞ ALANLARI
             </div>
             <div className="mt-3 divide-y divide-[#1C1F27]">
-              {interp.roadmap.internshipTracks.map((tr, idx) => (
+              {interp.roadmap.internshipAreas.map((tr, idx) => (
                 <div key={idx} className="py-3 first:pt-0 last:pb-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap justify-between gap-2">
                     <h3 className="text-xs font-semibold text-zinc-100">{tr.area}</h3>
                     <span className="font-mono-num text-[10px] text-zinc-400">{tr.timing}</span>
                   </div>
-                  <p className="mt-1 text-xs text-zinc-400">{tr.whyFit}</p>
+                  <p className="mt-1 text-xs text-zinc-400">{tr.rationale}</p>
                 </div>
               ))}
             </div>
           </div>
 
           <div className="rounded-md border border-[#222630] bg-[#101216] p-4">
-            <div className="font-mono-num text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              06 · {stats.isStudent ? 'MEZUNİYET ÖNCESİ HEDEFLER' : 'ÖNÜMÜZDEKİ 6–12 AY HEDEFLERİ'}
+            <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              06 · MEZUNİYET ÖNCESİ ({stats.estimatedGraduationYear}) TAMAMLAMAN GEREKEN HEDEFLER
             </div>
             <div className="mt-3 divide-y divide-[#1C1F27]">
-              {interp.roadmap.preGraduationMilestones.map((m, idx) => (
+              {interp.roadmap.preGraduationGoals.map((g, idx) => (
                 <div key={idx} className="py-3 first:pt-0 last:pb-0">
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold text-zinc-100">{m.goal}</h3>
+                    <h3 className="text-xs font-semibold text-zinc-100">{g.goal}</h3>
                     <span className="shrink-0 rounded border border-[#272C37] bg-[#0B0C10] px-2 py-0.5 font-mono-num text-[10px] text-zinc-300">
-                      {m.stage}
+                      {g.horizon}
                     </span>
                   </div>
-                  <p className="mt-1 text-xs text-zinc-400">{m.impact}</p>
+                  <p className="mt-1 text-xs text-zinc-400">{g.impact}</p>
                 </div>
               ))}
             </div>
@@ -844,42 +865,38 @@ export function AnalyticalDashboard({
       </section>
 
       {/* ================================================================ */}
-      {/* DATA SOURCES & METHODOLOGY TRANSPARENCY TABLE                    */}
+      {/* DATA SOURCES, CALIBRATION BOUNDARY & RELIABILITY TABLE           */}
       {/* ================================================================ */}
       <section className="rounded-md border border-[#222630] bg-[#101216] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222630] pb-3">
           <div>
             <h2 className="text-sm font-semibold text-zinc-100">
-              Veri Kaynakları, Güven Düzeyi ve Metodoloji Sınırları
+              Veri Kaynakları, Güven Düzeyi ve Model Sınırları
             </h2>
-            <p className="text-[11px] text-zinc-500">
-              İstatistiksel hesaplama motoru ile yorumlama/yol haritası katmanı mimari olarak ayrılmıştır
-            </p>
+            <p className="mt-0.5 text-[11px] text-zinc-400">{stats.confidence.modelCalibrationNote}</p>
           </div>
           <span className="font-mono-num text-[11px] text-zinc-300">
-            Güven: {stats.overallConfidence.level} (%{stats.overallConfidence.score}) · Hata Payı: ±
-            {stats.overallConfidence.marginOfError} puan
+            Güven: {stats.confidence.level} (%{stats.confidence.score}) · Aralık: ±{stats.confidence.marginOfError}p
           </span>
         </div>
 
         <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
           <div className="rounded border border-[#1D2028] bg-[#0B0C10] p-3">
-            <div className="font-mono-num text-[10px] uppercase tracking-wider text-emerald-400">
-              KAPSAMLANAN VERİLER
+            <div className="font-mono-num text-[10px] uppercase text-emerald-400">
+              DOĞRUDAN KULLANILAN VERİLER
             </div>
-            <ul className="mt-2 space-y-1.5 text-xs text-zinc-300">
-              {stats.overallConfidence.coverageNotes.map((n, i) => (
+            <ul className="mt-2 space-y-1 text-xs text-zinc-300">
+              {stats.confidence.coverageNotes.map((n, i) => (
                 <li key={i}>• {n}</li>
               ))}
             </ul>
           </div>
-
           <div className="rounded border border-[#1D2028] bg-[#0B0C10] p-3">
-            <div className="font-mono-num text-[10px] uppercase tracking-wider text-amber-400">
+            <div className="font-mono-num text-[10px] uppercase text-amber-400">
               BELİRSİZLİK VE VERİ KISITLARI
             </div>
-            <ul className="mt-2 space-y-1.5 text-xs text-zinc-400">
-              {stats.overallConfidence.limitations.map((l, i) => (
+            <ul className="mt-2 space-y-1 text-xs text-zinc-400">
+              {stats.confidence.limitations.map((l, i) => (
                 <li key={i}>• {l}</li>
               ))}
             </ul>
@@ -891,10 +908,10 @@ export function AnalyticalDashboard({
             <thead className="border-b border-[#222630] font-mono-num text-[10px] uppercase text-zinc-500">
               <tr>
                 <th className="pb-2 pr-3 font-medium">Kurum</th>
-                <th className="pb-2 pr-3 font-medium">Yayın / Rapor</th>
-                <th className="pb-2 pr-3 font-medium">Dönem</th>
+                <th className="pb-2 pr-3 font-medium">Yayın</th>
+                <th className="pb-2 pr-3 font-medium">Tarih</th>
                 <th className="pb-2 pr-3 font-medium">Katman</th>
-                <th className="pb-2 font-medium">Kullanım Kapsamı</th>
+                <th className="pb-2 font-medium">Kapsam</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1C1F27]">

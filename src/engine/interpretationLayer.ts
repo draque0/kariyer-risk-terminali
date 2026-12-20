@@ -1,242 +1,243 @@
-import {
-  ACADEMIC_STAGE_META,
-  DESTINATION_MARKETS,
-  getDepartmentRef,
-  getProfessionRef,
-  getSectorRef,
-} from '../data/trLaborMarketData';
+import { resolveDepartmentEntry } from '../data/catalogs/departments';
+import { resolveProfessionEntry } from '../data/catalogs/professions';
+import { getSectorEntry } from '../data/catalogs/sectors';
+import { ACADEMIC_STAGE_META, DESTINATION_MARKETS } from '../data/trLaborMarketData';
 import type {
   CareerInterpretationReport,
   FullAssessmentReport,
-  RoadmapItem,
+  RoadmapActionItem,
   StatisticalAnalysisOutput,
   UserProfile,
 } from '../types/assessment';
 import { runStatisticalAnalysis } from './statisticalEngine';
 
 /**
- * Yorumlama ve Kişisel Gelişim Yol Haritası Katmanı.
- * İstatistiksel motordan (statisticalEngine.ts) tamamen ayrı çalışır;
- * yalnızca motorun nicel çıktılarını ve kullanıcı hedeflerini işleyerek açıklanabilir strateji üretir.
+ * Ayrı Yorumlama ve Kişisel Gelişim Tavsiye Motoru.
+ * Motivasyon klişeleri üretmez; istatistiksel motorun nicel çıktılarından
+ * doğrudan eksikleri, beklenti uyumsuzluklarını ve somut adımları türetir.
  */
 export function buildInterpretationReport(
   profile: UserProfile,
   stats: StatisticalAnalysisOutput,
 ): CareerInterpretationReport {
   const stage = ACADEMIC_STAGE_META[profile.academicStage];
-  const dept = getDepartmentRef(profile.departmentId);
-  const sector = getSectorRef(profile.targetSectorId);
-  const prof = getProfessionRef(profile.targetProfessionId);
-  const effectiveCountry =
-    profile.workGeography === 'turkiye' ? 'tr' : profile.targetCountryId;
-  const dest = DESTINATION_MARKETS[effectiveCountry];
+  const dept = resolveDepartmentEntry(profile.departmentId, profile.customDepartmentName).entry;
+  const prof = resolveProfessionEntry(profile.targetProfessionId, profile.customProfessionName).entry;
+  const primarySector = getSectorEntry(profile.targetSectorIds[0] ?? prof.defaultSectorId);
+  const dest = DESTINATION_MARKETS[profile.workGeography === 'turkiye' ? 'tr' : profile.targetCountryId];
 
-  const allInterests = [...profile.interests, ...profile.customInterests].filter(Boolean);
-  const interestFocus = allInterests.length > 0 ? allInterests.slice(0, 3).join(', ') : sector.shortName;
+  // 1. Doğrudan Gerçekçi Durum Değerlendirmesi
+  const horizonPhrase = stats.isStudent
+    ? `${stats.estimatedGraduationYear} mezuniyet döneminde`
+    : 'önümüzdeki 6 aylık iş arama penceresinde';
 
-  // 1. Yönetici Özeti
-  const placementPhrase = stats.isStudent
-    ? `mezuniyet sonrası iş bulma olasılığınız %${stats.postGraduationPlacementPercent} (±${stats.overallConfidence.marginOfError} puan), mevcut ${stage.shortLabel} penceresinde 6 aylık yerleşme olasılığınız %${stats.jobPlacement6MonthPercent}`
-    : `önümüzdeki 6 ay içinde iş bulma olasılığınız %${stats.jobPlacement6MonthPercent} (±${stats.overallConfidence.marginOfError} puan)`;
+  const directRealityAssessment =
+    `${dept.name} (${stage.label}) profiliyle ${primarySector.name} sektöründe ${prof.name} hedefinde ` +
+    `${horizonPhrase} genel iş bulma olasılığın %${stats.generalPlacementProbPercent}, ` +
+    `doğrudan hedef pozisyonda işe girme olasılığın %${stats.targetRolePlacementProbPercent} ` +
+    `(±${stats.confidence.marginOfError} puan) ve mevcut maaş/şirket beklentilerini tam karşılayan teklif olasılığın ` +
+    `%${stats.expectationMetProbPercent}. Survival modeline göre hedef rolde tahmini iş arama süresi ` +
+    `${stats.estimatedSearchMonthsRange[0]}–${stats.estimatedSearchMonthsRange[1]} ay aralığında.`;
 
-  const executiveSummary = `${dept.label} / ${prof.label} rotasında ${placementPhrase} olarak hesaplandı. Rekabet gücünüz ${stats.competitivenessScore}/100 (${stats.competitivenessBand}), 5–10 yıllık mesleki gelecek dayanıklılığınız ${stats.careerFutureScore}/100 (${stats.careerFutureBand}) düzeyinde.`;
+  // 2. Mesleğe Özgü AI Anlatısı
+  const aiDomainNarrative =
+    `${prof.name} rolünde görev otomasyon riski %${stats.aiAutomationRiskPercent}, ` +
+    `mesleki dönüşüm şiddeti %${stats.aiTransformationRiskPercent}, AI verimlilik fırsatı ise ${stats.aiOpportunityScore}/100. ` +
+    `Bu rol için AI adaptasyonu şu anlama gelir: ${prof.aiDomainFrame}`;
 
-  // 2. AI Stratejik Değerlendirmesi (Otomasyon vs. Dönüşüm vs. Fırsat ayrımı)
-  let aiStrategicVerdict = '';
-  if (stats.aiAutomationRiskPercent < 35 && stats.aiTransformationRiskPercent >= 60) {
-    aiStrategicVerdict = `Hedef rolünüzde tam görev otomasyon riski sınırlı (%${stats.aiAutomationRiskPercent}), ancak mesleki dönüşüm şiddeti yüksek (%${stats.aiTransformationRiskPercent}). Meslek ortadan kalkmıyor; AI araçlarını entegre edenler ile etmeyenler arasında verimlilik makası açılıyor (AI Fırsat Skoru: ${stats.aiOpportunityScore}/100).`;
-  } else if (stats.aiAutomationRiskPercent >= 50) {
-    aiStrategicVerdict = `Meslekteki rutin görevlerin %${stats.aiAutomationRiskPercent}’i otomasyona açık ve dönüşüm riski %${stats.aiTransformationRiskPercent}. Buna karşılık AI Fırsat Skoru (${stats.aiOpportunityScore}/100) yüksek: rutin üretim yerine veri analitiği, otomasyon kurulumu ve karar sorumluluğu üstlenen adaylar yeni rollerde avantaj yakalıyor.`;
-  } else {
-    aiStrategicVerdict = `Otomasyon riski (%${stats.aiAutomationRiskPercent}) yönetilebilir düzeyde; mesleki dönüşüm (%${stats.aiTransformationRiskPercent}) ve AI Fırsat Skoru (${stats.aiOpportunityScore}/100) erken adaptasyon sağlayan adaylar için güçlü bir hızlandırıcı sunuyor.`;
-  }
-
-  // Pasif AI kullanım uyarısı
+  // 3. Pasif AI veya Düşük Teknik Temel Uyarısı
   let passiveAiWarning: string | null = null;
   if (
     (profile.aiFrequency === 'her_gun' || profile.aiFrequency === 'haftada_birkac') &&
     profile.aiPurpose === 'sadece_bilgi_ozet' &&
     profile.aiProjectBuilt === 'hayir'
   ) {
-    passiveAiWarning = `Pasif Kullanım Tespiti: AI araçlarını düzenli kullansanız da yalnızca bilgi alma/özet düzeyinde kaldığınız ve somut üretim/otomasyon gerçekleştirmediğiniz için AI Adaptasyon skorunuz ${stats.aiAdaptationScore}/100 (Pasif Kullanıcı) seviyesinde sınırlandı.`;
+    passiveAiWarning = `Pasif AI Kullanımı Tespiti: AI araçlarını düzenli kullansan da yalnızca bilgi/özet düzeyinde kaldığın ve üretim/otomasyon gerçekleştirmediğin için AI Adaptasyon skorun ${stats.aiAdaptationScore}/100 (Pasif Kullanıcı) seviyesinde sınırlandı.`;
+  } else if (profile.technicalSkillLevel <= 2 && stats.aiAdaptationScore >= 50) {
+    passiveAiWarning = `AI–Temel Yetkinlik Dengesizliği: AI araçlarına ilgin yüksek olsa da temel teknik/alan yetkinliğin (${profile.technicalSkillLevel}/5) zayıf. Temel alan bilgisi olmadan AI çıktısını doğrulayamamak işe alımda elenme riskini artırır.`;
   }
 
-  // GPA kalibrasyon notu
-  const gpaCalibrationNote =
-    stats.normalizedGpa4 !== null
-      ? `Not ortalamanız (${stats.normalizedGpa4.toFixed(2)}/4,00), ${dept.label} bölümünün ${dept.academicDifficulty.toFixed(2)}x akademik zorluk katsayısı ve üniversite çan sertliği ile birlikte kalibre edilerek ${stats.difficultyAdjustedGpaScore}/100 akademik güç skoruna dönüştürüldü.`
-      : 'Not sistemi standart dışı/eksik bırakıldığı için GPA skoru nötr kabul edildi; güncel 4’lük veya 100’lük ortalamanızı girerek tahmin kesinliğini artırabilirsiniz.';
-
-  // Yurt dışı hazırlık notu
-  let abroadReadinessNote: string | null = null;
-  if (profile.workGeography !== 'turkiye') {
-    abroadReadinessNote = `${dest.label} hedefinde yükseköğretim işsizliği %${dest.tertiaryUnemploymentRate} (OECD) ile Türkiye ortalamasından (%8,4) düşüktür. Ancak sponsorluk ve dil eşiği nedeniyle ${dest.requiredEnglishMin.toUpperCase()} İngilizce, güçlü GitHub/proje portföyü ve mümkünse yüksek lisans veya uluslararası staj köprüsü kritik önem taşır.`;
+  // 4. Çapraz Bölüm-Meslek Geçiş Notu (Örn. Endüstri Müh. -> Quantitative Analyst)
+  let crossFieldBridgeNote: string | null = null;
+  if (dept.domainPoolId !== prof.domainPoolId) {
+    crossFieldBridgeNote =
+      `Bölüm–Rol Köprüsü (${dept.name} → ${prof.name}): Seçtiğin hedef rol kendi bölümünden farklı bir uzmanlık havuzuna (${prof.category}) uzanıyor. ` +
+      `Bölümünün güçlü yönlerini koruyarak "${prof.coreSkills[0]}" ve "${prof.coreSkills[1]}" açıklarını projelerle kapatman gerekir.`;
   }
 
-  // 3. KİŞİSEL GELİŞİM YOL HARİTASI (6 somut blok)
-  const first3MonthsSkills: RoadmapItem[] = [];
+  // 5. Beklenti Gerçekçiliği Bulguları & Revizyon Önerileri
+  const expectationRealityFindings: string[] = [];
+  const expectationAdjustments: string[] = [];
+
+  if (stats.userSalaryRatioToMarket !== null && stats.userSalaryRatioToMarket > 1.25) {
+    const pctOver = Math.round((stats.userSalaryRatioToMarket - 1) * 100);
+    expectationRealityFindings.push(
+      `Başlangıç maaş beklentin, ${prof.name} / ${primarySector.shortName} ${stats.estimatedGraduationYear} reel medyanının (${stats.projectedGraduationSalaryTry.toLocaleString('tr-TR')} TL) %${pctOver} üzerinde.`,
+    );
+    expectationAdjustments.push(
+      `İlk iş maaş beklentini ${stats.projectedGraduationSalaryTry.toLocaleString('tr-TR')} TL reel bandına yaklaştırman veya öğrenme hızı yüksek rollerde başlangıç esnekliği tanıman teklif alma olasılığını belirgin biçimde yükseltir.`,
+    );
+  }
+
+  if (stats.companyPoolCoveragePercent < 35) {
+    expectationRealityFindings.push(
+      `Şirket tercihin piyasadaki açık pozisyon havuzunun yalnızca %${stats.companyPoolCoveragePercent}’ini kapsıyor (${profile.companyPreferenceStrictness === 'cok_kati' ? 'çok katı tercih' : 'dar kapsam'}).`,
+    );
+    expectationAdjustments.push(
+      `Yalnızca büyük/çok uluslu şirketlere başvurmak yerine hızlı büyüyen teknoloji firmaları, orta ölçekli uzman şirketler ve butik ekiplere de açık olman hedef rolde ilk deneyimi kazanma süreni kısaltır.`,
+    );
+  }
+
+  if (profile.preferredWorkMode === 'uzaktan' && primarySector.remoteShare < 35) {
+    expectationRealityFindings.push(
+      `${primarySector.name} sektöründe uzaktan çalışma payı düşük (%${primarySector.remoteShare}); yalnızca uzaktan arama seçeneği uygun ilanların çoğunu eliyor.`,
+    );
+    expectationAdjustments.push(
+      `${primarySector.shortName} için ilk 1–2 yılda hibrit veya saha/ofis esnekliği göstermen erişilebilir pozisyon sayısını 3 katın üzerine çıkarır.`,
+    );
+  }
+
+  if (!profile.openToEntryLevel && stats.isStudent) {
+    expectationAdjustments.push(
+      'Başlangıç (entry-level) ve aday programlarına kapalı olmak mezuniyet sonrası ilk 6 ayda yerleşme olasılığını düşürür; hızlı sorumluluk veren giriş rollerini değerlendir.',
+    );
+  }
+
+  if (profile.workGeography === 'yurt_disi' && (profile.englishLevel === 'yok' || profile.englishLevel === 'a1_a2' || profile.englishLevel === 'b1')) {
+    expectationRealityFindings.push(
+      `${dest.label} hedefi için İngilizce seviyen (${profile.englishLevel.toUpperCase()}) minimum sponsorluk/mülakat eşiğinin (${dest.requiredEnglishMin.toUpperCase()}) altında.`,
+    );
+    expectationAdjustments.push(
+      `${dest.label} doğrudan geçişi yerine önce İngilizceyi ${dest.requiredEnglishMin.toUpperCase()} düzeyine çıkarıp Türkiye’de çok uluslu firmalarda 1–2 yıl deneyim veya hedef ülkede yüksek lisans köprüsü kur.`,
+    );
+  }
+
+  if (expectationAdjustments.length === 0) {
+    expectationAdjustments.push(
+      'Maaş, şirket ölçeği ve çalışma esnekliği beklentilerin hedef piyasa koşullarıyla genel olarak uyumlu; ana kaldıraç teknik ve alan yetkinliği derinliği.',
+    );
+  }
+
+  // 6. KİŞİSEL GELİŞİM YOL HARİTASI (7 Başlık)
+  const first3MonthsSkills: RoadmapActionItem[] = [];
+
+  if (stats.domainReadinessScore < 68) {
+    first3MonthsSkills.push({
+      title: `${prof.name} Çekirdek Alan Eksiklerini Kapatma`,
+      priority: 'P1 · Kritik',
+      rationale: `Bölüm/meslek özelindeki alan hazırlık skorun ${stats.domainReadinessScore}/100. Teorik derslerin ötesinde uygulamalı beceri açığını kapatmalısın.`,
+      measurableOutput: `${prof.coreSkills[0]} konusunda doğrulanabilir 1 uygulamalı çıktı`,
+    });
+  }
 
   if (stats.aiAdaptationScore < 60) {
     first3MonthsSkills.push({
-      title: 'Pasif AI Kullanımından Üretken İş Akışına Geçiş',
+      title: `Pasif Kullanımdan ${prof.category} Odaklı Üretken AI’ya Geçiş`,
       priority: 'P1 · Kritik',
-      rationale: `Mevcut AI Adaptasyon skorunuz (${stats.aiAdaptationScore}/100) hedefinize kıyasla geride. ${prof.label} alanında düzenli çıktı üreten en az 2 AI iş akışı kurmalısınız.`,
-      measurableOutput: 'Kendi alanınızda dokümante edilmiş 2 üretken AI iş akışı / otomasyon şablonu',
+      rationale: `AI Adaptasyon skorun ${stats.aiAdaptationScore}/100 (${stats.aiAdaptationTier}). ${prof.aiDomainFrame}`,
+      measurableOutput: 'Kendi alanına özgü 2 tekrarlanabilir AI iş akışı veya analiz çalışması',
     });
   }
 
   if (profile.englishLevel === 'yok' || profile.englishLevel === 'a1_a2' || profile.englishLevel === 'b1') {
     first3MonthsSkills.push({
-      title:
-        profile.workGeography !== 'turkiye'
-          ? `Hedef Ülke (${dest.label}) İçin C1/B2+ İş İngilizcesi Sıçraması`
-          : 'Kurumsal ve Teknik İngilizceyi B2 Seviyesine Taşıma',
+      title: 'Mesleki İngilizceyi B2+ Seviyesine Taşıma',
       priority: 'P1 · Kritik',
-      rationale: 'Mevcut yabancı dil düzeyi teknik dokümantasyon, uluslararası staj ve yüksek ücretli rollerde birincil eleme bariyeridir.',
-      measurableOutput: 'Haftada 5 saat aktif konuşma/yazma pratiği + İngilizce teknik sunum/CV',
-    });
-  }
-
-  if (
-    profile.programmingLevel === 'yok' &&
-    (profile.targetSectorId === 'yazilim_ai' ||
-      profile.targetSectorId === 'finans_fintek' ||
-      profile.targetSectorId === 'savunma_imalat_muh')
-  ) {
-    first3MonthsSkills.push({
-      title: 'Alan Odaklı Python & SQL Veri Okuryazarlığı',
-      priority: 'P1 · Kritik',
-      rationale: `${sector.shortName} sektöründe kod ve veri sorgulama bilmeyen adayların giriş seviyesi rekabeti hızla daralıyor.`,
-      measurableOutput: 'SQL + Python ile gerçek bir Türkiye veri setini analiz eden 1 GitHub notebook’u',
-    });
-  }
-
-  if (profile.analyticalThinkingLevel <= 3 || profile.problemSolvingLevel <= 3) {
-    first3MonthsSkills.push({
-      title: 'Yapılandırılmış Vaka Analizi ve Sayısal Problem Çözme',
-      priority: 'P2 · Yüksek',
-      rationale: 'Mülakatlarda teorik bilgiden çok belirsiz bir iş problemini veriyle parçalayabilme becerisi ölçülür.',
-      measurableOutput: `${interestFocus} odağında 3 yazılı vaka çözüm raporu`,
+      rationale: 'B2 altı İngilizce seçici pozisyonların ve güncel uluslararası teknik literatürün önünü kapatıyor.',
+      measurableOutput: 'Alan içi İngilizce teknik metin/vaka sunumu + B2 seviye ölçümü',
     });
   }
 
   if (first3MonthsSkills.length < 3) {
     first3MonthsSkills.push({
-      title: `${sector.shortName} Alanında Derinleşmiş Uzmanlık Sinyali`,
+      title: `${primarySector.shortName} İçin Fark Yaratan Uzmanlık Derinliği`,
       priority: 'P2 · Yüksek',
-      rationale: `İlgi alanlarınız (${interestFocus}) ile hedef sektörün kesişiminde ölçülebilir bir uzmanlık nişi oluşturmak sizi genel aday havuzundan ayırır.`,
-      measurableOutput: 'Kamuya açık 1 teknik/sektörel analiz yazısı veya çalışan prototip',
+      rationale: `${prof.name} rolünde giriş seçiciliği ${prof.selectivityIndex}/100. Standart mezun profilinden somut çıktı kalitesiyle ayrışmalısın.`,
+      measurableOutput: 'Kamuya açık 1 teknik vaka analizi veya proje raporu',
     });
   }
 
-  // Teknik yetkinlik geliştirmeleri
-  const technicalUpgrades: RoadmapItem[] = prof.coreTechUpgrades.map((skill, idx) => ({
-    title: skill,
+  const technicalTopics: RoadmapActionItem[] = prof.coreSkills.map((sk, idx) => ({
+    title: sk,
     priority: idx === 0 ? 'P1 · Kritik' : idx === 1 ? 'P2 · Yüksek' : 'P3 · Destekleyici',
-    rationale: `${prof.label} için İŞKUR açık iş profilleri ve WEF 2025 dönüşüm raporunda öne çıkan çekirdek teknik gereksinim.`,
-    measurableOutput: 'Uygulamalı proje veya bağımsız sertifika ile doğrulanmış çıktı',
+    rationale: `${prof.name} pozisyonu için işveren mülakatlarında doğrudan ölçülen çekirdek teknik başlık.`,
+    measurableOutput: 'Uygulamalı proje veya bağımsız değerlendirme/sertifika kanıtı',
   }));
 
-  // Staj / erken kariyer alanları
   const internshipTiming =
-    profile.academicStage === 'hazirlik' || profile.academicStage === 'sinif_1'
-      ? 'Önümüzdeki Yaz (Gözlem / Erken Staj veya Lab)'
-      : profile.academicStage === 'sinif_2'
-        ? '2. Sınıf Yaz Dönemi (İlk Zorunlu/Gönüllü Staj)'
-        : profile.academicStage === 'sinif_3'
-          ? 'Acil: Yaz + 4. Sınıf Uzun Dönem Aday Mühendis/Analist Programı'
-          : profile.academicStage === 'sinif_4'
-            ? 'Hemen: Uzun Dönem Staj → Tam Zamanlı Dönüşüm (MT / New Grad)'
-            : 'Doğrudan Giriş / Junior–Mid Pozisyon & Proje Bazlı Deneyim';
+    stats.yearsToGraduation >= 4
+      ? 'Önümüzdeki Yaz: Temel Alan Stajı / Lab / Proje Takımı'
+      : stats.yearsToGraduation === 3
+        ? '2. Sınıf Yazı: İlk Hedef Sektör Stajı'
+        : stats.yearsToGraduation === 2
+          ? 'Acil: Yaz Stajı + Uzun Dönem Aday Programı Hazırlığı'
+          : stats.yearsToGraduation === 1
+            ? 'Hemen: Uzun Dönem Staj → Tam Zamanlı Dönüşüm / New Grad'
+            : 'Doğrudan Junior/Uzman Başvurusu + Referans Kanalı';
 
-  const internshipTracks = sector.entryInternshipAreas.map((area) => ({
+  const internshipAreas = primarySector.internshipAreas.map((area) => ({
     area,
     timing: internshipTiming,
-    whyFit: `${dept.label} altyapısı ve "${interestFocus}" ilgi odağınızla doğrudan örtüşen yüksek talep kanalı.`,
+    rationale: `${dept.name} → ${prof.name} rotasında en yüksek tam zamanlı dönüşüm sağlayan alan.`,
   }));
 
-  // Mezuniyet öncesi / önümüzdeki 12 ay hedefleri (sınıf seviyesine özel!)
-  const preGraduationMilestones: CareerInterpretationReport['roadmap']['preGraduationMilestones'] = [];
-
+  const preGraduationGoals: CareerInterpretationReport['roadmap']['preGraduationGoals'] = [];
   if (stats.isStudent) {
-    if (profile.portfolioLevel === 'yok' || profile.portfolioLevel === 'baslangic') {
-      preGraduationMilestones.push({
-        stage: 'İlk 60 Gün',
-        goal: 'Doğrulanabilir GitHub / Portföy ve Proje Sayfası Kurulumu',
-        impact: 'CV taramasında sadece diploma ve GPA ile değerlendirilme riskini kırar.',
+    if (stats.yearsToGraduation >= 2) {
+      preGraduationGoals.push({
+        horizon: `Önümüzdeki 12 Ay (${stats.currentYear}–${stats.currentYear + 1})`,
+        goal: `${prof.coreSkills[0]} odağında en az 2 ölçülebilir proje ve güncel portföy oluştur`,
+        impact: 'Alan yetkinliğini ve mülakat davet oranını somut olarak yukarı çeker.',
       });
     }
-    if (profile.internshipExperience === 'yok') {
-      preGraduationMilestones.push({
-        stage:
-          profile.academicStage === 'sinif_3' || profile.academicStage === 'sinif_4'
-            ? 'En Yakın Dönem'
-            : '2. / 3. Sınıf Yazı',
-        goal: 'Hedef Sektörde En Az 1 Uzun Dönem veya 2 Kısa Dönem Staj',
-        impact: 'Mezuniyet sonrası ilk 6 ayda iş bulma olasılığını ortalama +12 ile +18 puan artırır.',
+    if (profile.internshipExperience === 'yok' && dept.domainPoolId !== 'medicine_health') {
+      preGraduationGoals.push({
+        horizon: stats.yearsToGraduation <= 2 ? 'En Yakın Dönem' : '2.–3. Sınıf Yazı',
+        goal: `${primarySector.shortName} veya komşu sektörde en az 1 uzun dönem / 2 kısa dönem staj tamamla`,
+        impact: `Mezuniyet (${stats.estimatedGraduationYear}) sonrası 6 ayda hedef role yerleşme olasılığını +10 ila +18 puan artırır.`,
       });
     }
-    if (profile.aiProjectBuilt === 'hayir' || profile.aiProjectBuilt === 'kucuk_deneme') {
-      preGraduationMilestones.push({
-        stage: 'Mezuniyetten 6+ Ay Önce',
-        goal: 'Kendi Alanınızda Canlı Çalışan En Az 1 AI Destekli Proje Yayınlamak',
-        impact: 'AI Adaptasyon skorunuzu Pasif seviyeden Uygulayıcı/Üretken Öncü bandına taşır.',
+    if (dept.domainPoolId === 'medicine_health') {
+      preGraduationGoals.push({
+        horizon: 'Klinik Sınıflar & Mezuniyet Öncesi',
+        goal: 'İngilizce tıbbi literatür rutini + en az 1 kongre/araştırma projesi + TUS/USMLE branş stratejisi',
+        impact: 'Hem klinik uzmanlık hem akademik/uluslararası kariyer opsiyonlarını açık tutar.',
       });
     }
-    if (profile.academicCareerIntent !== 'hayir') {
-      preGraduationMilestones.push({
-        stage: '3. ve 4. Sınıf',
-        goal: 'TÜBİTAK 2209-A / Öğretim Üyesi Ar-Ge Projesi ve ALES/GRE/IELTS Hazırlığı',
-        impact: 'Lisansüstü kabul ve burs rekabetçiliğini belirgin biçimde güçlendirir.',
-      });
-    }
-    if (profile.entrepreneurshipIntent === 'aktif_planliyorum' || profile.entrepreneurshipIntent === 'girisimim_var') {
-      preGraduationMilestones.push({
-        stage: 'Mezuniyet Öncesi',
-        goal: 'Teknopark Ön Kuluçka / TÜBİTAK BİGG MVP Doğrulaması',
-        impact: 'Girişim başarılı olmasa bile ürün kurucusu profili kurumsal işe alımda büyük değer üretir.',
-      });
-    }
-    if (preGraduationMilestones.length < 3) {
-      preGraduationMilestones.push({
-        stage: 'Son Sınıf',
-        goal: 'Kurumsal Aday Programları (MT / Young Talent) ve Sektör Referans Ağı',
-        impact: 'TÜİK 14,2 aylık ortalama ilk iş bulma süresini mezuniyet öncesi teklifle sıfıra yaklaştırır.',
-      });
-    }
+    preGraduationGoals.push({
+      horizon: `Mezuniyet Öncesi (${stats.estimatedGraduationYear})`,
+      goal: `${prof.name} rolüne özel referans ağı, hedef şirket listesi (yalnız tek ölçek değil) ve mülakat simülasyonları`,
+      impact: `Tahmini iş arama süresini (${stats.estimatedSearchMonthsRange[0]}–${stats.estimatedSearchMonthsRange[1]} ay) alt banda çeker.`,
+    });
   } else {
-    preGraduationMilestones.push(
+    preGraduationGoals.push(
       {
-        stage: 'İlk 30 Gün',
-        goal: 'Hedef Role Özel ATS/Portföy Yenileme ve AI Çıktılarını CV’de Sayısallaştırma',
-        impact: 'Başvuru → mülakat dönüşüm oranında hızlı iyileşme sağlar.',
+        horizon: 'İlk 30 Gün',
+        goal: 'CV/Portföyü hedef rol anahtar kelimeleri ve ölçülebilir çıktılarla yenile, başvuru hunisini haftalık ölç',
+        impact: 'Düşük başvuru–mülakat dönüşümünü hızlıca düzeltir.',
       },
       {
-        stage: '30–90 Gün',
-        goal: `${prof.coreTechUpgrades[0]} Odağında Somut Vaka ve Sektörel Sertifika`,
-        impact: 'Benzer kıdemdeki adaylar arasında üst %25 dilime geçiş.',
-      },
-      {
-        stage: '3–6 Ay',
-        goal: 'Yüksek Dayanıklılıklı Hibrit/Global Rol veya Komşu Büyüyen Sektör Geçişi',
-        impact: '5–10 yıllık mesleki gelecek dayanıklılığını kalıcı olarak yukarı taşır.',
+        horizon: '30–90 Gün',
+        goal: `${prof.coreSkills[0]} ve alan içi AI iş akışında 1 somut vaka çalışması yayınla`,
+        impact: 'Aktif aday havuzunda teknik ve üretkenlik farkı yaratır.',
       },
     );
   }
 
   return {
-    executiveSummary,
-    aiStrategicVerdict,
+    directRealityAssessment,
+    aiDomainNarrative,
+    expectationRealityFindings,
     passiveAiWarning,
-    gpaCalibrationNote,
-    abroadReadinessNote,
+    crossFieldBridgeNote,
     roadmap: {
       first3MonthsSkills: first3MonthsSkills.slice(0, 4),
-      technicalUpgrades,
-      recommendedAiTools: prof.aiTools,
+      technicalTopics,
+      aiToolsForRole: prof.aiTools,
       concreteProjects: prof.projectIdeas,
-      internshipTracks,
-      preGraduationMilestones: preGraduationMilestones.slice(0, 4),
+      internshipAreas,
+      preGraduationGoals: preGraduationGoals.slice(0, 4),
+      expectationAdjustments,
     },
   };
 }

@@ -4,7 +4,7 @@ import { DynamicSurvey } from './components/DynamicSurvey';
 import { HistoryView } from './components/HistoryView';
 import { OverviewEntry } from './components/OverviewEntry';
 import { TopTerminalBar, type TerminalView } from './components/TopTerminalBar';
-import { DEFAULT_STUDENT_PROFILE } from './data/defaultProfiles';
+import { DEFAULT_USER_PROFILE } from './data/defaultProfiles';
 import {
   deleteSnapshot,
   loadSavedProfile,
@@ -18,7 +18,7 @@ import type { AnalysisSnapshot, UserProfile } from './types/assessment';
 export default function App() {
   const [view, setView] = useState<TerminalView>('overview');
   const [profile, setProfile] = useState<UserProfile>(() =>
-    loadSavedProfile(DEFAULT_STUDENT_PROFILE),
+    loadSavedProfile(DEFAULT_USER_PROFILE),
   );
   const [snapshots, setSnapshots] = useState<AnalysisSnapshot[]>(() => loadSnapshots());
 
@@ -29,8 +29,7 @@ export default function App() {
   const report = useMemo(() => evaluateCareerProfile(profile), [profile]);
 
   const handleSaveSnapshot = () => {
-    const next = saveSnapshot(profile, report.statistical);
-    setSnapshots(next);
+    setSnapshots(saveSnapshot(profile, report.statistical));
   };
 
   const handleDeleteSnapshot = (id: string) => {

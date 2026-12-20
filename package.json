@@ -1,7 +1,7 @@
 {
   "name": "kariyer-risk-terminali",
   "private": true,
-  "version": "2.0.0",
+  "version": "3.0.0",
   "type": "module",
   "main": "electron/main.cjs",
   "description": "Kariyer Risk Terminali — Üniversite öğrencileri ve profesyoneller için kariyer riski ve yapay zekâ rekabet gücü analiz uygulaması",

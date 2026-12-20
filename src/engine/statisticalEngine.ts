@@ -1,53 +1,37 @@
+import { resolveDepartmentEntry } from '../data/catalogs/departments';
+import { resolveDynamicQuestions, STAGE_ORDER } from '../data/catalogs/domainQuestions';
+import { resolveProfessionEntry } from '../data/catalogs/professions';
+import { getSectorEntry } from '../data/catalogs/sectors';
 import {
   ACADEMIC_STAGE_META,
+  COMPANY_PREFERENCE_CATALOG,
+  CURRENT_ANALYSIS_YEAR,
   DATASET_META,
   DESTINATION_MARKETS,
   getCityRef,
-  getDepartmentRef,
-  getProfessionRef,
-  getSectorRef,
   getUniversityTierRef,
   inferUniversityTier,
 } from '../data/trLaborMarketData';
 import type {
   ConfidenceMetadata,
   FactorAttribution,
-  FutureOutlookSubscores,
-  GpaScale,
   LanguageLevel,
   PeerComparisonGroup,
+  ScenarioProjection,
   StatisticalAnalysisOutput,
   UserProfile,
 } from '../types/assessment';
+import { parseGpaInput, parseOptionalNumberInput } from './gpaParser';
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-function formatSigned(val: number, unit = 'puan'): string {
-  const rounded = Math.round(val);
-  if (rounded > 0) return `+${rounded} ${unit}`;
-  if (rounded < 0) return `${rounded} ${unit}`;
+function fmtSigned(val: number, unit = 'puan'): string {
+  const r = Math.round(val);
+  if (r > 0) return `+${r} ${unit}`;
+  if (r < 0) return `${r} ${unit}`;
   return `0 ${unit}`;
-}
-
-/**
- * YÖK 100'lük -> 4'lük standart dönüşüm yaklaşımı.
- * 'diger' ölçekte sahte kesinlik üretmemek için null döner.
- */
-export function normalizeGpaTo4(value: number, scale: GpaScale): number | null {
-  if (!Number.isFinite(value) || value <= 0) return null;
-  if (scale === '4') {
-    return Number(clamp(value, 0, 4).toFixed(2));
-  }
-  if (scale === '100') {
-    const safe = clamp(value, 0, 100);
-    if (safe < 50) return Number(((safe / 50) * 1.0).toFixed(2));
-    // YÖK tablosu: 50 -> 1.00, 76.66 -> 3.00, 100 -> 4.00
-    const converted = 1.0 + ((safe - 50) / 50) * 3.0;
-    return Number(clamp(converted, 0, 4).toFixed(2));
-  }
-  return null;
 }
 
 const LANG_RANK: Record<LanguageLevel, number> = {
@@ -58,11 +42,50 @@ const LANG_RANK: Record<LanguageLevel, number> = {
   c1_c2: 4,
 };
 
+/**
+ * Survival Analysis (Exponential Hazard Model):
+ * Medyan iş arama süresi M için aylık işe yerleşme hızı lambda = ln(2) / M.
+ * 6 ay içinde işe girme olasılığı: P(T <= 6) = 1 - exp(-6 * lambda).
+ */
+function survivalProbWithinMonths(medianMonths: number, horizonMonths: number): number {
+  const safeMedian = clamp(medianMonths, 0.8, 42);
+  const lambda = Math.LN2 / safeMedian;
+  return 1 - Math.exp(-lambda * horizonMonths);
+}
+
 export function runStatisticalAnalysis(profile: UserProfile): StatisticalAnalysisOutput {
   const stageMeta = ACADEMIC_STAGE_META[profile.academicStage];
-  const dept = getDepartmentRef(profile.departmentId);
-  const sector = getSectorRef(profile.targetSectorId);
-  const prof = getProfessionRef(profile.targetProfessionId);
+  const stageOrder = STAGE_ORDER[profile.academicStage];
+  const yearsToGrad = stageMeta.yearsToGraduation;
+  const estimatedGraduationYear = CURRENT_ANALYSIS_YEAR + yearsToGrad;
+
+  const resolvedDept = resolveDepartmentEntry(profile.departmentId, profile.customDepartmentName);
+  const dept = resolvedDept.entry;
+  const resolvedProf = resolveProfessionEntry(profile.targetProfessionId, profile.customProfessionName);
+  const prof = resolvedProf.entry;
+
+  const selectedSectorIds =
+    profile.targetSectorIds.length > 0 ? profile.targetSectorIds : [prof.defaultSectorId];
+  const primarySector = getSectorEntry(selectedSectorIds[0]);
+  const allSelectedSectors = selectedSectorIds.map((id) => getSectorEntry(id));
+
+  // Önceliklendirilmiş çoklu sektör bileşimi (#1 %55, #2 %30, #3+ %15)
+  const sectorBlendDemand =
+    allSelectedSectors.length === 1
+      ? primarySector.iskurDemandIndex
+      : Math.round(
+          primarySector.iskurDemandIndex * 0.55 +
+            (allSelectedSectors[1]?.iskurDemandIndex ?? primarySector.iskurDemandIndex) * 0.3 +
+            (allSelectedSectors[2]?.iskurDemandIndex ?? primarySector.iskurDemandIndex) * 0.15,
+        );
+
+  const sectorBlendGrowth =
+    allSelectedSectors.length === 1
+      ? primarySector.annualEmploymentGrowthRate
+      : primarySector.annualEmploymentGrowthRate * 0.55 +
+        (allSelectedSectors[1]?.annualEmploymentGrowthRate ?? primarySector.annualEmploymentGrowthRate) * 0.3 +
+        (allSelectedSectors[2]?.annualEmploymentGrowthRate ?? primarySector.annualEmploymentGrowthRate) * 0.15;
+
   const effectiveUniTierId = inferUniversityTier(profile.universityName, profile.universityTierId);
   const uniTier = getUniversityTierRef(effectiveUniTierId);
   const city = getCityRef(profile.city);
@@ -72,87 +95,107 @@ export function runStatisticalAnalysis(profile: UserProfile): StatisticalAnalysi
   const destMarket = DESTINATION_MARKETS[effectiveCountryId];
 
   // =========================================================================
-  // 1. AKADEMİK BAŞARI KALİBRASYONU (GPA + Bölüm Zorluğu + Üniversite + YKS)
+  // 1. GPA AYRIŞTIRMA & ZORLUK KALİBRASYONU (Bug #13: boş != 0)
   // =========================================================================
-  const normalizedGpa4 = normalizeGpaTo4(profile.gpaValue, profile.gpaScale);
-  let difficultyAdjustedGpaScore = 58; // varsayılan orta taban (ölçek 'diger' veya girilmemişse)
+  const gpaParsed = parseGpaInput(profile.gpaRaw, profile.gpaScale);
+  let difficultyAdjustedGpaScore = 54; // Eksikse nötr taban
 
-  if (normalizedGpa4 !== null) {
-    // Zor bölüm ve sert çan üniversitesinde aynı GPA daha yüksek göreceli başarı taşır
+  if (!gpaParsed.isEmpty && gpaParsed.isValid && gpaParsed.normalized4 !== null) {
     const effectiveNorm = dept.typicalGpa4 / uniTier.gradingStrictnessFactor;
-    const relativeDelta = normalizedGpa4 - effectiveNorm; // örn. +0.40 -> ortalamanın çok üstü
-    const rawAcademic = 62 + relativeDelta * 30 + (dept.academicDifficulty - 1.0) * 18;
-    difficultyAdjustedGpaScore = Math.round(clamp(rawAcademic, 18, 98));
+    const relDelta = gpaParsed.normalized4 - effectiveNorm;
+    // Kural 1: Yalnızca GPA tek başına olağanüstü iş bulma garantisi vermez, makul tavan uygulanır
+    difficultyAdjustedGpaScore = Math.round(
+      clamp(58 + relDelta * 26 + (dept.academicDifficulty - 1.0) * 16, 12, 92),
+    );
   }
 
-  let yksBonus = 0;
-  if (profile.yksRank !== null && profile.yksRank > 0) {
-    if (profile.yksRank <= 5000) yksBonus = 8;
-    else if (profile.yksRank <= 25000) yksBonus = 5;
-    else if (profile.yksRank <= 75000) yksBonus = 3;
-    else if (profile.yksRank <= 150000) yksBonus = 1;
-  }
+  const yksRank = parseOptionalNumberInput(profile.yksRankRaw);
+  const yksBonus =
+    yksRank !== null && yksRank > 0
+      ? yksRank <= 5000
+        ? 5
+        : yksRank <= 25000
+          ? 3
+          : yksRank <= 75000
+            ? 1.5
+            : 0
+      : 0;
 
   // =========================================================================
-  // 2. GERÇEK YAPAY ZEKÂ ADAPTASYON KAPASİTESİ (0 - 100)
-  // Pasif kullanım (her gün soru sormak ama üretmemek) ile üretken adaptasyonu ayırır!
+  // 2. DİNAMİK ALAN YETKİNLİĞİ SKORU (Bölüm + Hedef Meslek + Sınıf)
+  // =========================================================================
+  const dynamicQ = resolveDynamicQuestions(dept.domainPoolId, prof.domainPoolId, profile.academicStage);
+  const domainAttributions: FactorAttribution[] = [];
+
+  let weightedDomainSum = 0;
+  let totalDomainWeight = 0;
+  let answeredDomainCount = 0;
+
+  for (const q of dynamicQ.questions) {
+    const rawAns = profile.domainAnswers[q.id];
+    const hasAnswer = typeof rawAns === 'number' && Number.isFinite(rawAns);
+    // Cevaplanmadıysa sınıf seviyesine uygun muhafazakâr varsayılan (şişirme yok!)
+    const score = hasAnswer ? clamp(rawAns, 0, 100) : stageOrder <= 1 ? 42 : 35;
+    if (hasAnswer) answeredDomainCount++;
+
+    weightedDomainSum += score * q.weight;
+    totalDomainWeight += q.weight;
+
+    domainAttributions.push({
+      id: `dom_${q.id}`,
+      label: q.label.length > 68 ? `${q.label.slice(0, 65)}...` : q.label,
+      category: 'Alan Yetkinliği',
+      delta: Number(((score - 55) * 0.25).toFixed(1)),
+      displayDelta: `${Math.round(score)}/100`,
+      explanation: hasAnswer
+        ? 'Bölüm/meslek özelinde verdiğiniz yanıttan doğrudan ağırlıklandırıldı.'
+        : 'Bu dinamik soru henüz yanıtlanmadığı için muhafazakâr taban değer kullanıldı.',
+      sourceTag: 'Dinamik Alan Havuzu',
+    });
+  }
+
+  const domainReadinessScore =
+    totalDomainWeight > 0 ? Math.round(clamp(weightedDomainSum / totalDomainWeight, 12, 98)) : 50;
+
+  // Bölüm-Meslek geçiş uyumu (ör. Endüstri Müh. -> Quant Analyst)
+  const isNaturalMajorFit = prof.preferredDomainPools.includes(dept.domainPoolId);
+  const crossFieldGapPenalty = isNaturalMajorFit ? 0 : -8;
+
+  // =========================================================================
+  // 3. GERÇEK YAPAY ZEKÂ ADAPTASYON KAPASİTESİ & 3'LÜ AI ETKİ GÖSTERGESİ
+  // Kural 3: Sık AI kullanımı tek başına yüksek yetkinlik değildir!
   // =========================================================================
   const aiAttributions: FactorAttribution[] = [];
 
-  const freqPointsMap: Record<UserProfile['aiFrequency'], number> = {
-    hic: 0,
-    ayda_birkac: 3,
-    haftada_birkac: 6,
-    her_gun: 10, // Sıklık tek başına en fazla 10/100 taşır!
-  };
-  const purposePointsMap: Record<UserProfile['aiPurpose'], number> = {
-    kullanmiyorum: 0,
-    sadece_bilgi_ozet: 10,
-    karma_taslak: 20,
-    aktif_is_uretimi: 30,
-  };
-  const automationPointsMap: Record<UserProfile['aiAutomationSkill'], number> = {
-    hayir: 0,
-    hazir_araclar: 8,
-    no_code_api: 16,
-    ozel_sistem_kodlama: 22,
-  };
-  const domainPointsMap: Record<UserProfile['aiDomainApplication'], number> = {
-    hayir: 0,
-    deneme_asamasinda: 6,
-    duzenli_uyguluyorum: 13,
-    is_akisi_tasarliyorum: 18,
-  };
-  const aiProjectPointsMap: Record<UserProfile['aiProjectBuilt'], number> = {
-    hayir: 0,
-    kucuk_deneme: 5,
-    tamamlanmis_1_proje: 10,
-    coklu_veya_canli_proje: 14,
-  };
-  const learningPointsMap: Record<UserProfile['aiLearningHoursWeekly'], number> = {
-    '0': 0,
-    '1_2': 2,
-    '3_5': 4,
-    '6_plus': 6,
-  };
+  const freqPts: Record<UserProfile['aiFrequency'], number> = { hic: 0, ayda_birkac: 3, haftada_birkac: 6, her_gun: 9 };
+  const purposePts: Record<UserProfile['aiPurpose'], number> = { kullanmiyorum: 0, sadece_bilgi_ozet: 9, karma_taslak: 19, aktif_is_uretimi: 30 };
+  const autoPts: Record<UserProfile['aiAutomationSkill'], number> = { hayir: 0, hazir_araclar: 8, no_code_api: 16, ozel_sistem_kodlama: 23 };
+  const domAiPts: Record<UserProfile['aiDomainApplication'], number> = { hayir: 0, deneme_asamasinda: 6, duzenli_uyguluyorum: 13, is_akisi_tasarliyorum: 18 };
+  const projAiPts: Record<UserProfile['aiProjectBuilt'], number> = { hayir: 0, kucuk_deneme: 5, tamamlanmis_1_proje: 10, coklu_veya_canli_proje: 14 };
+  const learnPts: Record<UserProfile['aiLearningHoursWeekly'], number> = { '0': 0, '1_2': 2, '3_5': 4, '6_plus': 6 };
 
-  const pFreq = freqPointsMap[profile.aiFrequency];
-  const pPurpose = purposePointsMap[profile.aiPurpose];
-  const pAuto = automationPointsMap[profile.aiAutomationSkill];
-  const pDomain = domainPointsMap[profile.aiDomainApplication];
-  const pProj = aiProjectPointsMap[profile.aiProjectBuilt];
-  const pLearn = learningPointsMap[profile.aiLearningHoursWeekly];
+  const pFreq = freqPts[profile.aiFrequency];
+  const pPurp = purposePts[profile.aiPurpose];
+  const pAuto = autoPts[profile.aiAutomationSkill];
+  const pDomAi = domAiPts[profile.aiDomainApplication];
+  const pProjAi = projAiPts[profile.aiProjectBuilt];
+  const pLearn = learnPts[profile.aiLearningHoursWeekly];
 
-  let rawAiAdaptation = pFreq + pPurpose + pAuto + pDomain + pProj + pLearn;
+  let rawAiAdaptation = pFreq + pPurp + pAuto + pDomAi + pProjAi + pLearn;
 
-  // KRİTİK KURAL: Pasif tavanı — sadece bilgi almak için kullanan ve proje/otomasyon üretmeyen kişi yüksek puan alamaz
-  const isPurePassiveUser =
+  const isPurePassiveAi =
     profile.aiPurpose === 'sadece_bilgi_ozet' &&
     profile.aiAutomationSkill === 'hayir' &&
     profile.aiProjectBuilt === 'hayir';
 
-  if (isPurePassiveUser) {
-    rawAiAdaptation = Math.min(rawAiAdaptation, 34);
+  if (isPurePassiveAi) {
+    rawAiAdaptation = Math.min(rawAiAdaptation, 32);
+  }
+
+  // Senaryo 10 kuralı: Teknik/alan yetkinliği çok düşükken yüksek AI kullanımı tek başına "Üretken Öncü" yanılsaması yaratmasın!
+  const technicalFloor = (profile.technicalSkillLevel * 20 + domainReadinessScore) / 2;
+  if (technicalFloor < 42 && rawAiAdaptation > 68) {
+    rawAiAdaptation = Math.round(rawAiAdaptation * 0.82);
   }
 
   const aiAdaptationScore = Math.round(clamp(rawAiAdaptation, 0, 100));
@@ -161,7 +204,7 @@ export function runStatisticalAnalysis(profile: UserProfile): StatisticalAnalysi
       ? 'Üretken Öncü'
       : aiAdaptationScore >= 52
         ? 'Uygulayıcı'
-        : isPurePassiveUser && profile.aiFrequency !== 'hic'
+        : isPurePassiveAi && profile.aiFrequency !== 'hic'
           ? 'Pasif Kullanıcı'
           : aiAdaptationScore >= 18
             ? 'Pasif Kullanıcı'
@@ -170,459 +213,482 @@ export function runStatisticalAnalysis(profile: UserProfile): StatisticalAnalysi
   aiAttributions.push(
     {
       id: 'ai_purpose',
-      label: 'Kullanım Derinliği (Bilgi vs. İş Üretimi)',
+      label: 'Kullanım Derinliği (Bilgi Tüketimi vs. Üretim)',
       category: 'AI Adaptasyon',
-      delta: pPurpose - 15,
-      displayDelta: `${pPurpose}/30`,
-      explanation:
-        profile.aiPurpose === 'aktif_is_uretimi'
-          ? 'AI araçlarını doğrudan çıktı üretimi için kullanmanız en yüksek adaptasyon sinyalidir.'
-          : profile.aiPurpose === 'sadece_bilgi_ozet'
-            ? 'Yalnızca bilgi/özet amaçlı pasif kullanım gerçek üretim kapasitesi oluşturmadığı için puan tavanıyla sınırlandırıldı.'
-            : 'Taslak ve karma kullanım orta seviye adaptasyon sağlar; tam üretim iş akışına geçmek büyük fark yaratır.',
-      sourceTag: 'Adaptasyon Modeli',
+      delta: pPurp - 15,
+      displayDelta: `${pPurp}/30`,
+      explanation: isPurePassiveAi
+        ? 'Yalnızca bilgi alma/özet düzeyinde kullanım üretken kapasite oluşturmadığı için tavan puanla (<=32) sınırlandı.'
+        : 'AI araçlarını doğrudan iş/çıktı üretimi için kullanma yoğunluğu.',
+      sourceTag: 'AI Adaptasyon Çerçevesi',
     },
     {
-      id: 'ai_automation',
-      label: 'AI Otomasyon & Sistem Kurma',
+      id: 'ai_auto',
+      label: 'AI Otomasyon & İş Akışı Kurma',
       category: 'AI Adaptasyon',
       delta: pAuto - 10,
-      displayDelta: `${pAuto}/22`,
-      explanation:
-        pAuto >= 16
-          ? 'API/no-code veya özel kodla otomasyon kurabilmeniz işverenlerin aradığı üst %15 AI profiline girer.'
-          : 'Otomasyon ve tekrarlayan iş akışı kurma becerisi geliştirildiğinde rekabet gücünüz hızla sıçrar.',
-      sourceTag: 'WEF 2025 / LinkedIn',
+      displayDelta: `${pAuto}/23`,
+      explanation: `Mesleğe özgü çerçeve: ${prof.aiDomainFrame}`,
+      sourceTag: 'WEF 2025',
     },
     {
-      id: 'ai_domain',
-      label: 'Kendi Alanında AI Uygulama',
+      id: 'ai_domain_app',
+      label: 'Kendi Alanında Uygulama + AI Proje Kanıtı',
       category: 'AI Adaptasyon',
-      delta: pDomain - 8,
-      displayDelta: `${pDomain}/18`,
-      explanation: `${prof.label} alanında AI entegrasyon seviyeniz mesleki dönüşüm baskısını doğrudan dengeler.`,
-      sourceTag: 'ILO WP 140',
-    },
-    {
-      id: 'ai_project',
-      label: 'AI Proje Kanıtı',
-      category: 'AI Adaptasyon',
-      delta: pProj - 6,
-      displayDelta: `${pProj}/14`,
-      explanation:
-        pProj >= 10
-          ? 'Tamamlanmış AI projesi, "AI biliyorum" beyanından çok daha güçlü ve doğrulanabilir bir mülakat kanıtıdır.'
-          : 'Portföyde gösterilebilir bir AI projesi henüz yok; ilk somut proje skoru doğrudan yükseltir.',
-      sourceTag: 'LinkedIn 2025',
+      delta: pDomAi + pProjAi - 14,
+      displayDelta: `${pDomAi + pProjAi}/32`,
+      explanation: 'Alan içi uygulamalı AI deneyimi ve doğrulanabilir proje çıktısı.',
+      sourceTag: 'ILO WP 140 / LinkedIn',
     },
   );
 
-  // =========================================================================
-  // 3. ÜÇ AYRI YAPAY ZEKÂ ETKİ GÖSTERGESİ (ILO + OECD + WEF)
-  // =========================================================================
+  // 3 ayrı AI etki göstergesi
   const aiAutomationRiskPercent = Math.round(
-    clamp(prof.automationRisk * 0.72 + sector.aiExposureBase * 0.28, 10, 88),
+    clamp(prof.automationRisk * 0.75 + primarySector.aiDisruptionPace * 0.25, 10, 86),
   );
   const aiTransformationRiskPercent = Math.round(
-    clamp(prof.transformationRisk * 0.7 + sector.aiExposureBase * 0.3, 25, 95),
+    clamp(prof.transformationRisk * 0.72 + primarySector.aiDisruptionPace * 0.28, 28, 96),
   );
-  // AI Fırsat Skoru: Meslek/sektör augmentation potansiyeli + kullanıcının adaptasyon kaldıraç uyumu
   const aiOpportunityScore = Math.round(
-    clamp(
-      prof.aiOpportunityScore * 0.55 +
-        sector.aiOpportunityBase * 0.25 +
-        aiAdaptationScore * 0.2,
-      25,
-      98,
-    ),
+    clamp(prof.aiOpportunityScore * 0.6 + primarySector.newRoleCreationScore * 0.2 + aiAdaptationScore * 0.2, 24, 98),
   );
 
   // =========================================================================
-  // 4. REKABET GÜCÜ SKORU (0 - 100) — SINIF SEVİYESİNE GÖRE KALİBRE
+  // 4. REKABET GÜCÜ SKORU (0 - 100) — GERÇEKÇİ & SINIF-DUYARLI
   // =========================================================================
   const compAttributions: FactorAttribution[] = [];
 
-  // 4a. Akademik temel (max ~22 puan)
-  const academicComponent = (difficultyAdjustedGpaScore / 100) * 16 + uniTier.employerSignalBonus * 0.55 + yksBonus * 0.5;
-  const academicDeltaVsMid = academicComponent - 13;
+  // Akademik katkı (Kural 1 & 2: GPA + Prestij kontrollü ağırlık taşır, tek başına uçurmaz!)
+  const academicPoints = (difficultyAdjustedGpaScore / 100) * 12 + uniTier.employerSignalBonus * 0.65 + yksBonus * 0.4;
+  const academicDelta = academicPoints - 10;
   compAttributions.push({
-    id: 'comp_academic',
-    label: 'Kalibre Akademik Profil (GPA × Bölüm Zorluğu × Üniversite)',
+    id: 'comp_acad',
+    label: 'Akademik Profil (GPA × Bölüm Zorluğu × Üniversite)',
     category: 'Eğitim',
-    delta: Number(academicDeltaVsMid.toFixed(1)),
-    displayDelta: formatSigned(academicDeltaVsMid),
-    explanation:
-      normalizedGpa4 !== null
-        ? `Normalize GPA ${normalizedGpa4.toFixed(2)}/4,00; ${dept.label} zorluk katsayısı (${dept.academicDifficulty.toFixed(2)}x) ve üniversite çan faktörüyle değerlendirildi.`
-        : 'Not sistemi "Diğer" seçildiği için akademik bileşen bölüm tabanından nötr kalibre edildi.',
+    delta: Number(academicDelta.toFixed(1)),
+    displayDelta: fmtSigned(academicDelta),
+    explanation: gpaParsed.isEmpty
+      ? 'Not ortalaması boş bırakıldığı için nötr taban uygulandı (sıfır kabul edilmedi).'
+      : `Normalize GPA ${gpaParsed.normalized4?.toFixed(2)}/4,00 (${dept.academicDifficulty.toFixed(2)}x bölüm zorluğu). Prestij veya GPA tek başına iş garantisi vermez.`,
     sourceTag: 'YÖK / TÜİK',
   });
 
-  // 4b. Dil yetkinliği (max ~15 puan)
-  const engScoreMap: Record<LanguageLevel, number> = { yok: 0, a1_a2: 3, b1: 6.5, b2: 11, c1_c2: 14.5 };
-  const secLangBonusMap: Record<LanguageLevel, number> = { yok: 0, a1_a2: 0.5, b1: 1.5, b2: 2.5, c1_c2: 3.5 };
-  const langComponent = engScoreMap[profile.englishLevel] + secLangBonusMap[profile.secondLanguageLevel];
-  const langDelta = langComponent - 8;
+  // Dinamik alan yetkinliği katkısı (en güçlü ayırt edici!)
+  const domainDelta = (domainReadinessScore - 52) * 0.34 + crossFieldGapPenalty * 0.4;
+  compAttributions.push({
+    id: 'comp_domain',
+    label: `Alan Yetkinliği (${prof.name})`,
+    category: 'Alan Yetkinliği',
+    delta: Number(domainDelta.toFixed(1)),
+    displayDelta: fmtSigned(domainDelta),
+    explanation: isNaturalMajorFit
+      ? `${dept.name} bölümünün ${prof.name} rolüyle alan uyumu güçlü; dinamik alan skorunuz ${domainReadinessScore}/100.`
+      : `${dept.name} bölümünden ${prof.name} hedefine çapraz geçiş yapıyorsunuz; köprü teknik yetkinlikleri kritik ağırlık taşıyor.`,
+    sourceTag: 'Dinamik Alan Modeli',
+  });
+
+  // Genel teknik, dijital, analitik, iletişim
+  const genSkillAvg =
+    (profile.technicalSkillLevel * 1.3 +
+      profile.digitalSkillLevel * 0.9 +
+      profile.analyticalThinkingLevel * 1.1 +
+      profile.communicationLevel * 0.8 +
+      profile.problemSolvingLevel * 1.1) /
+    5.2;
+  const genSkillDelta = (genSkillAvg - 3.1) * 5.8;
+  compAttributions.push({
+    id: 'comp_gen_skills',
+    label: 'Teknik, Dijital ve Analitik Yetkinlikler',
+    category: 'Genel Yetkinlik',
+    delta: Number(genSkillDelta.toFixed(1)),
+    displayDelta: fmtSigned(genSkillDelta),
+    explanation: `Ağırlıklı genel yetkinlik ortalamanız ${genSkillAvg.toFixed(1)}/5,0.`,
+    sourceTag: 'İŞKUR Beceri Profili',
+  });
+
+  // Yabancı dil
+  const engPts: Record<LanguageLevel, number> = { yok: 0, a1_a2: 2.5, b1: 6, b2: 10.5, c1_c2: 14 };
+  const secPts: Record<LanguageLevel, number> = { yok: 0, a1_a2: 0.5, b1: 1.5, b2: 2.5, c1_c2: 3 };
+  const langDelta = engPts[profile.englishLevel] + secPts[profile.secondLanguageLevel] - 7.5;
   compAttributions.push({
     id: 'comp_lang',
-    label: 'Yabancı Dil Rekabetçiliği',
-    category: 'Yetkinlik',
+    label: 'Yabancı Dil Yeterliliği',
+    category: 'Genel Yetkinlik',
     delta: Number(langDelta.toFixed(1)),
-    displayDelta: formatSigned(langDelta),
-    explanation:
-      LANG_RANK[profile.englishLevel] >= 3
-        ? `İngilizce (${profile.englishLevel.toUpperCase().replace('_', '–')}) kurumsal ve uluslararası işveren eşiğini karşılıyor.`
-        : 'B2 altı İngilizce seviyesi kurumsal staj ve çok uluslu işe alım havuzunun önemli bölümünü daraltıyor.',
+    displayDelta: fmtSigned(langDelta),
+    explanation: `İngilizce (${profile.englishLevel.toUpperCase().replace('_', '–')}) seçici kurumsal ve uluslararası rollerde doğrudan eleme kriteridir.`,
     sourceTag: 'İŞKUR / OECD',
   });
 
-  // 4c. Teknik, Programlama & Bilişsel Yetkinlikler (max ~22 puan)
-  const progMap: Record<UserProfile['programmingLevel'], number> = {
+  // Staj & Deneyim (Kural 4: 1. sınıf & hazırlık staj yokluğundan ASLA cezalandırılmaz!)
+  const internPts: Record<UserProfile['internshipExperience'], number> = {
     yok: 0,
-    temel_syntax: 3,
-    proje_gelistirme: 6.5,
-    uretim_seviyesi: 9,
+    kisa_donem_1: 5.5,
+    uzun_donem_veya_2_plus: 10.5,
+    calisma_deneyimi_var: 12.5,
   };
-  const isTechHeavySector =
-    profile.targetSectorId === 'yazilim_ai' ||
-    profile.targetSectorId === 'savunma_imalat_muh' ||
-    profile.targetSectorId === 'finans_fintek';
-  const progWeight = isTechHeavySector ? 1.0 : 0.55;
-  const cognitiveAvg =
-    (profile.technicalSkillLevel +
-      profile.analyticalThinkingLevel +
-      profile.communicationLevel +
-      profile.problemSolvingLevel) /
-    4;
-  const techComponent = progMap[profile.programmingLevel] * progWeight + cognitiveAvg * 2.7;
-  const techDelta = techComponent - 12.5;
-  compAttributions.push({
-    id: 'comp_tech',
-    label: 'Teknik, Programlama ve Analitik Donanım',
-    category: 'Yetkinlik',
-    delta: Number(techDelta.toFixed(1)),
-    displayDelta: formatSigned(techDelta),
-    explanation: `Teknik/analitik/iletişim ortalamanız ${cognitiveAvg.toFixed(1)}/5; programlama düzeyi hedef sektör ağırlığıyla (${isTechHeavySector ? 'yüksek' : 'destekleyici'}) skorlandı.`,
-    sourceTag: 'İŞKUR İPA 2025',
-  });
-
-  // 4d. Projeler, Portföy/GitHub, Sertifika ve Kulüp (sınıf seviyesine uyarlı)
-  const projMap: Record<UserProfile['projectExperience'], number> = {
-    yok: 0,
-    ders_projesi: 3.5,
-    kisisel_1_2: 7.5,
-    uretim_veya_yarisma_3_plus: 11,
-  };
-  const portMap: Record<UserProfile['portfolioLevel'], number> = {
-    yok: 0,
-    baslangic: 2,
-    aktif_guncel: 5,
-    guclu_referansli: 7.5,
-  };
-  const certMap: Record<UserProfile['certificationDepth'], number> = {
-    yok: 0,
-    online_kurs: 1.5,
-    sektorel_belge: 3.5,
-    uluslararasi_sinav: 5.5,
-  };
-  const clubMap: Record<UserProfile['clubActivity'], number> = {
-    yok: 0,
-    uye: 1,
-    aktif_ekip: 2.5,
-    yonetim_liderlik: 4,
-  };
-  const portfolioEvidenceScore =
-    projMap[profile.projectExperience] +
-    portMap[profile.portfolioLevel] +
-    certMap[profile.certificationDepth] +
-    clubMap[profile.clubActivity];
-  // 1. sınıftan 4. sınıf kadar proje/portföy beklenmez; beklenti tabanı sınıf katsayısıyla ölçeklenir
-  const expectedPortfolioBaseline = 5 + stageMeta.expectedProjectWeight * 8;
-  const portfolioDelta = (portfolioEvidenceScore - expectedPortfolioBaseline) * 0.85;
-  compAttributions.push({
-    id: 'comp_portfolio',
-    label: 'Proje, Portföy/GitHub ve Topluluk Kanıtı',
-    category: 'Deneyim',
-    delta: Number(portfolioDelta.toFixed(1)),
-    displayDelta: formatSigned(portfolioDelta),
-    explanation:
-      stageMeta.isStudent
-        ? `${stageMeta.shortLabel} beklenti bandına göre proje, portföy ve topluluk çıktılarınız değerlendirildi.`
-        : 'Somut proje, sertifika ve doğrulanabilir portföy kanıtları işveren elemesinde belirleyici ağırlık taşır.',
-    sourceTag: 'LinkedIn 2025',
-  });
-
-  // 4e. Staj & İş Deneyimi — ÖĞRENCİ ADALET KURALI!
-  // Hazırlık / 1. / 2. sınıfta staj olmaması ceza DEĞİL, erken staj büyük bonustur!
-  const internRawMap: Record<UserProfile['internshipExperience'], number> = {
-    yok: 0,
-    kisa_donem_1: 6,
-    uzun_donem_veya_2_plus: 11,
-    calisma_deneyimi_var: 13,
-  };
-  const internRaw = internRawMap[profile.internshipExperience];
-  const expectedInternBaseline = stageMeta.expectedInternshipWeight * 7.5;
-  let internDelta = internRaw - expectedInternBaseline;
-  if (stageMeta.isStudent && stageMeta.expectedInternshipWeight <= 0.35 && internRaw === 0) {
-    // 1. ve 2. sınıfta staj yokluğunu cezalandırma (0 nötr tut)
-    internDelta = 0;
+  const internRaw = internPts[profile.internshipExperience];
+  let internDelta = internRaw - stageMeta.expectedInternshipWeight * 7.5;
+  if (stageMeta.expectedInternshipWeight === 0 && internRaw === 0) {
+    internDelta = 0; // 1. sınıf & Hazırlık sıfır ceza!
   }
-  if (!stageMeta.isStudent && profile.experienceYears >= 2) {
-    internDelta += Math.min(7, profile.experienceYears * 1.1);
+  if (!stageMeta.isStudent && profile.experienceYears >= 1) {
+    internDelta += Math.min(8, profile.experienceYears * 1.4);
   }
   compAttributions.push({
     id: 'comp_intern',
-    label: stageMeta.isStudent ? 'Staj Deneyimi (Sınıf Seviyesine Göre)' : 'Saha ve İş Deneyimi',
-    category: 'Deneyim',
+    label: stageMeta.isStudent ? `Staj / Saha Deneyimi (${stageMeta.shortLabel})` : 'Saha & İş Deneyimi',
+    category: 'Genel Yetkinlik',
     delta: Number(internDelta.toFixed(1)),
-    displayDelta: formatSigned(internDelta),
+    displayDelta: fmtSigned(internDelta),
     explanation:
-      stageMeta.isStudent && internRaw === 0 && stageMeta.expectedInternshipWeight <= 0.35
-        ? `${stageMeta.shortLabel} düzeyinde henüz staj/iş deneyimi olmaması olumsuz bir kriter olarak cezalandırılmadı.`
-        : stageMeta.isStudent && internRaw === 0
-          ? `${stageMeta.shortLabel} seviyesinde mezuniyet yaklaştığı için staj eksikliği rakiplere göre dezavantaj oluşturuyor.`
-          : 'Doğrulanmış staj / saha deneyimi işe alım dönüşümünü en hızlı artıran faktörlerden biridir.',
-    sourceTag: 'İŞKUR / LinkedIn',
+      stageMeta.expectedInternshipWeight === 0 && internRaw === 0
+        ? `${stageMeta.label} düzeyinde staj/iş deneyimi olmaması olumsuz puanlanmadı (0 nötr).`
+        : internRaw === 0
+          ? `${stageMeta.label} seviyesinde staj eksikliği rakiplere karşı dezavantaj yaratıyor.`
+          : 'Doğrulanmış saha/staj deneyimi aday profilini somut biçimde güçlendiriyor.',
+    sourceTag: 'LinkedIn / İŞKUR',
   });
 
-  // 4f. AI Adaptasyon & Sektörel Talep Katkısı
-  const aiCompDelta = (aiAdaptationScore - 45) * 0.24;
+  // Proje, Portföy, Sertifika, Kulüp
+  const projPts: Record<UserProfile['projectExperience'], number> = { yok: 0, ders_projesi: 2.5, kisisel_1_2: 6.5, uretim_veya_yarisma_3_plus: 10 };
+  const portPts: Record<UserProfile['portfolioLevel'], number> = { yok: 0, baslangic: 1.5, aktif_guncel: 4.5, guclu_referansli: 7 };
+  const certPts: Record<UserProfile['certificationDepth'], number> = { yok: 0, online_kurs: 1, sektorel_belge: 3, uluslararasi_sinav: 5 };
+  const clubPts: Record<UserProfile['clubActivity'], number> = { yok: 0, uye: 0.8, aktif_ekip: 2, yonetim_liderlik: 3.5 };
+  const evidenceScore = projPts[profile.projectExperience] + portPts[profile.portfolioLevel] + certPts[profile.certificationDepth] + clubPts[profile.clubActivity];
+  const evidenceDelta = (evidenceScore - (3.5 + stageMeta.expectedProjectWeight * 7.5)) * 0.75;
+  compAttributions.push({
+    id: 'comp_evidence',
+    label: 'Proje, Portföy/GitHub, Sertifika ve Topluluk',
+    category: 'Genel Yetkinlik',
+    delta: Number(evidenceDelta.toFixed(1)),
+    displayDelta: fmtSigned(evidenceDelta),
+    explanation: 'Sınıf seviyenize göre beklenen somut çıktı ve kanıt düzeyiyle karşılaştırıldı.',
+    sourceTag: 'LinkedIn 2025',
+  });
+
+  // AI Adaptasyon katkısı (Senaryo 10 korumalı: düşük teknik temelde AI tek başına rekabeti şişirmez)
+  const aiWeightInComp = profile.technicalSkillLevel <= 2 ? 0.12 : 0.2;
+  const aiCompDelta = (aiAdaptationScore - 46) * aiWeightInComp;
   compAttributions.push({
     id: 'comp_ai',
-    label: 'Üretken Yapay Zekâ Adaptasyonu',
+    label: 'Üretken AI Adaptasyon Kaldıracı',
     category: 'AI Adaptasyon',
     delta: Number(aiCompDelta.toFixed(1)),
-    displayDelta: formatSigned(aiCompDelta),
-    explanation: `AI Adaptasyon skorunuz (${aiAdaptationScore}/100 — ${aiAdaptationTier}) aday havuzundaki üretkenlik konumunuzu doğrudan etkiler.`,
-    sourceTag: 'WEF 2025 / OECD',
-  });
-
-  const demandCompDelta = ((sector.iskurDemandIndex + prof.iskurHardToFill) / 2 - 70) * 0.2;
-  compAttributions.push({
-    id: 'comp_demand',
-    label: 'Hedef Sektör ve Meslek Talebi',
-    category: 'Piyasa & Hedef',
-    delta: Number(demandCompDelta.toFixed(1)),
-    displayDelta: formatSigned(demandCompDelta),
-    explanation: `${sector.shortName} İŞKUR talep endeksi (${sector.iskurDemandIndex}/100) ve mesleki temin güçlüğü (${prof.iskurHardToFill}/100).`,
-    sourceTag: 'İŞKUR İPA 2025',
+    displayDelta: fmtSigned(aiCompDelta),
+    explanation:
+      profile.technicalSkillLevel <= 2 && aiAdaptationScore >= 55
+        ? 'AI kullanımınız yüksek olsa da temel teknik/alan yetkinliği zayıf olduğundan AI katkısı gerçekçi biçimde sınırlandı.'
+        : `AI Adaptasyon (${aiAdaptationScore}/100 — ${aiAdaptationTier}) mesleki dönüşümde rekabet farkı yaratır.`,
+    sourceTag: 'WEF / ILO',
   });
 
   const competitivenessScore = Math.round(
     clamp(
-      50 +
-        academicDeltaVsMid +
-        langDelta +
-        techDelta +
-        portfolioDelta +
-        internDelta +
-        aiCompDelta +
-        demandCompDelta,
-      14,
-      97,
+      48 + academicDelta + domainDelta + genSkillDelta + langDelta + internDelta + evidenceDelta + aiCompDelta,
+      12,
+      95,
     ),
   );
 
   const competitivenessBand: StatisticalAnalysisOutput['competitivenessBand'] =
-    competitivenessScore >= 78
+    competitivenessScore >= 76
       ? 'Üst Dilim'
-      : competitivenessScore >= 62
+      : competitivenessScore >= 60
         ? 'Güçlü'
-        : competitivenessScore >= 45
+        : competitivenessScore >= 44
           ? 'Orta'
           : 'Gelişim Gerekli';
 
   // =========================================================================
-  // 5. İŞ BULMA OLASILIĞI: 6 AY & MEZUNİYET SONRASI (ÖĞRENCİLER İÇİN AYRI)
+  // 5. İŞ BEKLENTİLERİ & GERÇEKÇİLİK ANALİZİ (BÖLÜM 6)
   // =========================================================================
-  const placementAttributions: FactorAttribution[] = [];
+  const expectationAttributions: FactorAttribution[] = [];
 
-  // Taban piyasa emilim gücü (TÜİK bölüm istihdam + hedef ülke OECD + İŞKUR talep)
-  const baseAbsorption =
-    dept.employmentRate * 0.34 +
-    sector.iskurDemandIndex * 0.28 +
-    (100 - destMarket.tertiaryUnemploymentRate * 2.8) * 0.2 +
-    (profile.remoteOpenness === 'uzaktan_global'
-      ? 92
-      : profile.remoteOpenness === 'uzaktan_tr'
-        ? Math.max(city.jobDensity, 84)
-        : city.jobDensity) *
-      0.18;
+  // 5a. Reel Maaş Beklentisi vs. Mezuniyet Yılı Piyasa Medyanı
+  const marketEntrySalaryTry2026 = Math.round(
+    prof.entrySalaryTry2026 * primarySector.salaryMultiplier * (profile.workGeography === 'yurt_disi' ? destMarket.salaryMultiplierVsTr : 1),
+  );
+  // 2026 reel TL cinsinden mezuniyet yılı tahmini reel ücret bandı
+  const projectedGraduationSalaryTry = Math.round(
+    marketEntrySalaryTry2026 * Math.pow(1 + DATASET_META.annualRealWageGrowthBase, yearsToGrad),
+  );
+  const expectedSalaryNum = parseOptionalNumberInput(profile.expectedStartSalaryRaw);
+  const userSalaryRatioToMarket =
+    expectedSalaryNum !== null && expectedSalaryNum > 0
+      ? Number((expectedSalaryNum / projectedGraduationSalaryTry).toFixed(2))
+      : null;
 
-  // Bireysel rekabet sapması
-  const compLift = (competitivenessScore - 55) * 0.62;
-  placementAttributions.push({
-    id: 'pl_comp',
-    label: 'Bireysel Rekabet Gücü Sapması',
-    category: 'Yetkinlik',
-    delta: Number(compLift.toFixed(1)),
-    displayDelta: formatSigned(compLift, '%'),
-    explanation: `Rekabet gücü skorunuz (${competitivenessScore}/100) hedef piyasadaki temel yerleşme olasılığını yukarı/aşağı taşır.`,
+  let salaryExpectationDelta = 0;
+  if (userSalaryRatioToMarket !== null) {
+    if (userSalaryRatioToMarket > 1.7) {
+      salaryExpectationDelta = profile.salaryFlexibility === 'cok_kati' ? -24 : profile.salaryFlexibility === 'orta' ? -17 : -11;
+    } else if (userSalaryRatioToMarket > 1.35) {
+      salaryExpectationDelta = profile.salaryFlexibility === 'cok_kati' ? -16 : profile.salaryFlexibility === 'orta' ? -11 : -6;
+    } else if (userSalaryRatioToMarket > 1.15) {
+      salaryExpectationDelta = profile.salaryFlexibility === 'cok_kati' ? -8 : -4;
+    } else if (userSalaryRatioToMarket <= 1.0 && profile.acceptsBelowMarketForExp) {
+      salaryExpectationDelta = 5;
+    }
+
+    if (profile.acceptsBelowMarketForExp && salaryExpectationDelta < 0) {
+      salaryExpectationDelta = Math.round(salaryExpectationDelta * 0.72);
+    }
+
+    expectationAttributions.push({
+      id: 'exp_salary',
+      label: 'Başlangıç Maaş Beklentisi Uyumu (2026 Reel TL)',
+      category: 'Beklenti & Esneklik',
+      delta: salaryExpectationDelta,
+      displayDelta: fmtSigned(salaryExpectationDelta, '%'),
+      explanation: `Beklentiniz (${expectedSalaryNum!.toLocaleString('tr-TR')} TL) hedef rol/sektör reel medyanının (${projectedGraduationSalaryTry.toLocaleString('tr-TR')} TL) ${userSalaryRatioToMarket}x katı.`,
+      sourceTag: 'Reel Ücret Kalibrasyonu',
+    });
+  }
+
+  // 5b. Şirket Büyüklüğü Tercihi ve Katılığı (Senaryo 8!)
+  const chosenCompanyMetas = COMPANY_PREFERENCE_CATALOG.filter((c) =>
+    profile.companyPreferences.includes(c.id),
+  );
+  const rawPoolSum = chosenCompanyMetas.reduce((acc, c) => acc + c.marketShareWeight, 0);
+  const companyPoolCoveragePercent = clamp(Math.round((rawPoolSum / 85) * 100), 10, 100);
+  const avgCompanySelectivity =
+    chosenCompanyMetas.length > 0
+      ? chosenCompanyMetas.reduce((acc, c) => acc + c.selectivityPenalty, 0) / chosenCompanyMetas.length
+      : 6;
+
+  let companyRestrictionDelta = 0;
+  if (companyPoolCoveragePercent < 25) {
+    companyRestrictionDelta =
+      profile.companyPreferenceStrictness === 'cok_kati'
+        ? -20
+        : profile.companyPreferenceStrictness === 'orta'
+          ? -12
+          : -6;
+  } else if (companyPoolCoveragePercent < 45) {
+    companyRestrictionDelta =
+      profile.companyPreferenceStrictness === 'cok_kati'
+        ? -12
+        : profile.companyPreferenceStrictness === 'orta'
+          ? -6
+          : -2;
+  } else if (companyPoolCoveragePercent >= 70) {
+    companyRestrictionDelta = 4;
+  }
+  if (avgCompanySelectivity >= 12 && profile.companyPreferenceStrictness !== 'esnek') {
+    companyRestrictionDelta -= 5;
+  }
+
+  expectationAttributions.push({
+    id: 'exp_company',
+    label: 'Şirket Ölçeği Havuzu ve Tercih Katılığı',
+    category: 'Beklenti & Esneklik',
+    delta: companyRestrictionDelta,
+    displayDelta: fmtSigned(companyRestrictionDelta, '%'),
+    explanation: `Seçtiğiniz şirket tipleri piyasadaki açık pozisyon havuzunun yaklaşık %${companyPoolCoveragePercent}’ini kapsıyor (katılık: ${profile.companyPreferenceStrictness === 'cok_kati' ? 'çok katı' : profile.companyPreferenceStrictness}).`,
+    sourceTag: 'Fırsat Havuzu Modeli',
+  });
+
+  // 5c. Lokasyon, Çalışma Koşulu ve Giriş Esnekliği
+  let flexibilityDelta = 0;
+  if (profile.onlySpecificCities && !profile.willingToRelocateCity && city.jobDensity < 75 && profile.preferredWorkMode !== 'uzaktan') {
+    flexibilityDelta -= 8;
+  }
+  if (profile.preferredWorkMode === 'uzaktan' && primarySector.remoteShare < 35) {
+    flexibilityDelta -= 9;
+  }
+  if (!profile.openToEntryLevel && stageMeta.isStudent) {
+    flexibilityDelta -= 10;
+  }
+  if (profile.acceptsInternToFullTime && stageMeta.isStudent) {
+    flexibilityDelta += 5;
+  }
+  if (profile.openToHorizontalPivot || profile.openToInternalSwitch) {
+    flexibilityDelta += 3;
+  }
+  if (selectedSectorIds.length >= 2) {
+    flexibilityDelta += 4;
+  }
+
+  expectationAttributions.push({
+    id: 'exp_flex',
+    label: 'Lokasyon, Çalışma Modeli ve Giriş Esnekliği',
+    category: 'Beklenti & Esneklik',
+    delta: flexibilityDelta,
+    displayDelta: fmtSigned(flexibilityDelta, '%'),
+    explanation:
+      flexibilityDelta < 0
+        ? 'Şehir, yalnızca uzaktan çalışma veya başlangıç pozisyonu kısıtları sektör yapısıyla sürtünme oluşturuyor.'
+        : 'Stajdan geçiş, yatay geçiş veya çoklu sektör açıklığı fırsat havuzunuzu genişletiyor.',
+    sourceTag: 'Piyasa Uyum Modeli',
+  });
+
+  const expectationRealismScore = Math.round(
+    clamp(74 + salaryExpectationDelta * 1.4 + companyRestrictionDelta * 1.2 + flexibilityDelta * 1.1, 15, 96),
+  );
+
+  // =========================================================================
+  // 6. SURVIVAL ANALYSIS + 3 ZAMAN UFKU + 3 SENARYO + 3 AYRI OLASILIK
+  // =========================================================================
+  const targetPlacementAttributions: FactorAttribution[] = [];
+
+  // Bölüm mezun arz baskısı (yüksek arz = rekabet sertleşir)
+  const supplyPressure = (dept.annualGraduateSupplyIndex - 62) * 0.16;
+  targetPlacementAttributions.push({
+    id: 'tp_supply',
+    label: `${dept.name} Mezun Arzı & TÜİK İstihdam Tabanı`,
+    category: 'Piyasa & Arz',
+    delta: Number((-supplyPressure + (dept.tuikEmploymentRate - 74) * 0.35).toFixed(1)),
+    displayDelta: fmtSigned(-supplyPressure + (dept.tuikEmploymentRate - 74) * 0.35, '%'),
+    explanation: `TÜİK kayıtlı istihdam %${dept.tuikEmploymentRate}, ortalama ilk iş süresi ${dept.firstJobMonths} ay, yıllık mezun arz yoğunluğu ${dept.annualGraduateSupplyIndex}/100.`,
+    sourceTag: 'TÜİK / YÖK 2025',
+  });
+
+  // Meslek seçiciliği ve talep
+  const roleMarketDelta = (prof.demandIndex - 72) * 0.32 - (prof.selectivityIndex - 68) * 0.38;
+  targetPlacementAttributions.push({
+    id: 'tp_role',
+    label: `Hedef Rol Talebi ve Seçicilik (${prof.name})`,
+    category: 'Piyasa & Arz',
+    delta: Number(roleMarketDelta.toFixed(1)),
+    displayDelta: fmtSigned(roleMarketDelta, '%'),
+    explanation: `Talep endeksi ${prof.demandIndex}/100, giriş seçiciliği ${prof.selectivityIndex}/100 (yüksek seçicilik giriş barajını zorlaştırır).`,
+    sourceTag: 'İŞKUR / WEF 2025',
+  });
+
+  // Bireysel rekabet & alan yetkinliği
+  const compHazardShift = (competitivenessScore - 54) * 0.55;
+  targetPlacementAttributions.push({
+    id: 'tp_comp',
+    label: 'Bireysel Rekabet & Alan Hazırlığı',
+    category: 'Genel Yetkinlik',
+    delta: Number(compHazardShift.toFixed(1)),
+    displayDelta: fmtSigned(compHazardShift, '%'),
+    explanation: `Rekabet gücü (${competitivenessScore}/100) ve alan yetkinliği (${domainReadinessScore}/100) mezuniyet sonrası işe yerleşme hızını belirler.`,
     sourceTag: 'Çok Faktörlü Model',
   });
 
-  // Yurt dışı hedefi: OECD düşük işsizlik avantajı vs. vize/dil sürtünmesi
-  let abroadDelta = 0;
-  const abroadFrictionApplied = profile.workGeography !== 'turkiye';
-  if (abroadFrictionApplied) {
-    const meetsEnglish = LANG_RANK[profile.englishLevel] >= LANG_RANK[destMarket.requiredEnglishMin];
-    const hasSecondLang = LANG_RANK[profile.secondLanguageLevel] >= 2;
-    const rawFriction = destMarket.visaLanguageFriction;
-    const mitigatedFriction =
-      rawFriction -
-      (meetsEnglish ? 5 : -8) -
-      (destMarket.localLanguageBonus && hasSecondLang ? 5 : 0) -
-      (profile.remoteOpenness === 'uzaktan_global' && sector.remoteFriendlyScore >= 70 ? 4 : 0) -
-      (profile.academicStage === 'yuksek_lisans' ? 4 : 0);
+  // Mezuniyet yılı zaman serisi etkisi (Kural 5 & Bölüm 7: geleceğin arz/talep/AI kayması)
+  const netAnnualDemandDrift =
+    sectorBlendGrowth * 0.65 -
+    (aiAutomationRiskPercent > 48 && aiAdaptationScore < 50 ? 2.4 : 0.4) -
+    (dept.annualGraduateSupplyIndex > 78 ? 0.9 : 0);
+  const graduationHorizonShift = Number(clamp(netAnnualDemandDrift * yearsToGrad, -12, 12).toFixed(1));
 
-    // 'her_ikisi' seçilirse Türkiye B planı sürtünmeyi yarı yarıya yumuşatır
-    const effectiveFriction =
-      profile.workGeography === 'her_ikisi' ? Math.max(0, mitigatedFriction * 0.35) : Math.max(2, mitigatedFriction);
+  if (yearsToGrad > 0) {
+    targetPlacementAttributions.push({
+      id: 'tp_grad_year',
+      label: `${estimatedGraduationYear} Mezuniyet Yılı Makro Projeksiyonu`,
+      category: 'Piyasa & Arz',
+      delta: graduationHorizonShift,
+      displayDelta: fmtSigned(graduationHorizonShift, '%'),
+      explanation: `${yearsToGrad} yıl sonraki mezuniyet döneminizde sektör büyümesi (%${sectorBlendGrowth.toFixed(1)}/yıl), mezun arzı ve AI dönüşümü birleştirildi. Henüz kazanmadığınız beceriler mevcut sayılmadı.`,
+      sourceTag: 'Zaman Serisi / WEF',
+    });
+  }
 
-    abroadDelta = -effectiveFriction;
-    placementAttributions.push({
-      id: 'pl_abroad',
-      label: `${destMarket.label} Hedefi (Vize, Dil ve Denklik Sürtünmesi)`,
-      category: 'Piyasa & Hedef',
-      delta: Number(abroadDelta.toFixed(1)),
-      displayDelta: formatSigned(abroadDelta, '%'),
-      explanation: `${destMarket.label} yükseköğretim işsizliği %${destMarket.tertiaryUnemploymentRate} ile düşük olsa da Türk adaylar için vize sponsorluğu ve ${destMarket.requiredEnglishMin.toUpperCase()} dil eşiği geçiş sürtünmesi yaratır.`,
+  // Yurt dışı hedefi (OECD + Vize/Dil)
+  let abroadShift = 0;
+  if (profile.workGeography !== 'turkiye') {
+    const meetsEng = LANG_RANK[profile.englishLevel] >= LANG_RANK[destMarket.requiredEnglishMin];
+    const hasLocal = LANG_RANK[profile.secondLanguageLevel] >= 2;
+    const rawFric =
+      destMarket.visaLanguageFriction -
+      (meetsEng ? 4 : -8) -
+      (destMarket.localLanguageBonus && hasLocal ? 4 : 0) -
+      (profile.academicStage === 'yuksek_lisans' || profile.academicStage === 'doktora' ? 4 : 0);
+    abroadShift = -(profile.workGeography === 'her_ikisi' ? Math.max(0, rawFric * 0.35) : Math.max(3, rawFric));
+
+    targetPlacementAttributions.push({
+      id: 'tp_abroad',
+      label: `${destMarket.label} Piyasa & Vize/Dil Dengesi`,
+      category: 'Piyasa & Arz',
+      delta: Number(abroadShift.toFixed(1)),
+      displayDelta: fmtSigned(abroadShift, '%'),
+      explanation: `${destMarket.label} yükseköğretim işsizliği %${destMarket.tertiaryUnemploymentRate} (OECD) olsa da vize sponsorluğu ve ${destMarket.requiredEnglishMin.toUpperCase()} dil şartı net erişimi etkiler.`,
       sourceTag: 'OECD 2024–25',
     });
-  } else {
-    const cityDelta = (city.jobDensity - 70) * 0.14;
-    if (Math.abs(cityDelta) >= 1.5) {
-      placementAttributions.push({
-        id: 'pl_city',
-        label: `${city.name} Yerel Piyasa Yoğunluğu`,
-        category: 'Piyasa & Hedef',
-        delta: Number(cityDelta.toFixed(1)),
-        displayDelta: formatSigned(cityDelta, '%'),
-        explanation: `${city.name} açık iş yoğunluğu (${city.jobDensity}/100) ve TÜİK işsizlik oranı (%${city.unemploymentRate}).`,
-        sourceTag: city.exactTuik ? 'TÜİK İl Verisi' : 'TÜİK İBBS-2',
-      });
-    }
   }
 
-  // Eğitim durumu & mezuniyet yakınlığı
-  let educationStatusDelta = 0;
-  if (profile.educationStatus === 'donduruldu_veya_terk') {
-    educationStatusDelta = -10;
-    placementAttributions.push({
-      id: 'pl_edu_pause',
-      label: 'Eğitim Sürekliliği Kesintisi',
-      category: 'Eğitim',
-      delta: educationStatusDelta,
-      displayDelta: formatSigned(educationStatusDelta, '%'),
-      explanation: 'Diplomanın henüz tamamlanmamış/dondurulmuş olması kurumsal filtrelerde sürtünme yaratabilir; güçlü portföy ile dengelenebilir.',
-      sourceTag: 'YÖK / İŞKUR',
-    });
-  }
-
-  // Aktif başvuru hunisi sinyali (özellikle 4. sınıf, yeni mezun ve çalışanlar için)
-  let funnelDelta = 0;
-  if (profile.applicationsLast3Months >= 8) {
+  // Mezun aktif iş arama hunisi (Senaryo 7!)
+  let activeSearchFunnelShift = 0;
+  if (!stageMeta.isStudent && profile.isActivelySearching && profile.applicationsLast3Months >= 8) {
     const conv = (profile.interviewsLast3Months / profile.applicationsLast3Months) * 100;
-    if (conv < 6) funnelDelta = -11;
-    else if (conv >= 18) funnelDelta = 8;
-    else if (conv >= 10) funnelDelta = 3;
+    if (conv < 6) activeSearchFunnelShift = -13;
+    else if (conv < 10) activeSearchFunnelShift = -5;
+    else if (conv >= 18) activeSearchFunnelShift = 8;
 
-    placementAttributions.push({
-      id: 'pl_funnel',
-      label: 'Son 3 Ay Başvuru → Mülakat Sinyali',
-      category: 'Deneyim',
-      delta: funnelDelta,
-      displayDelta: formatSigned(funnelDelta, '%'),
-      explanation: `${profile.applicationsLast3Months} başvurudan ${profile.interviewsLast3Months} mülakat (%${conv.toFixed(1)} dönüşüm) canlı piyasa tepkisini yansıtır.`,
+    targetPlacementAttributions.push({
+      id: 'tp_funnel',
+      label: 'Canlı Başvuru → Mülakat Hunisi (Son 3 Ay)',
+      category: 'Piyasa & Arz',
+      delta: activeSearchFunnelShift,
+      displayDelta: fmtSigned(activeSearchFunnelShift, '%'),
+      explanation: `${profile.applicationsLast3Months} başvuruda ${profile.interviewsLast3Months} mülakat (%${conv.toFixed(1)} dönüşüm) aktif piyasa tepkisini doğrudan yansıtır.`,
       sourceTag: 'Canlı Başvuru Verisi',
     });
   }
 
-  // AI otomasyon kırılganlığına karşı kişisel AI adaptasyon dengesi
-  const aiPlacementBalance = (aiAdaptationScore - aiAutomationRiskPercent) * 0.16;
-  placementAttributions.push({
-    id: 'pl_ai_net',
-    label: 'AI Otomasyon Baskısı vs. Kişisel Adaptasyon',
-    category: 'AI Adaptasyon',
-    delta: Number(aiPlacementBalance.toFixed(1)),
-    displayDelta: formatSigned(aiPlacementBalance, '%'),
-    explanation: `Görev otomasyon riski (%${aiAutomationRiskPercent}) ile kişisel AI adaptasyonunuz (${aiAdaptationScore}/100) arasındaki net denge.`,
-    sourceTag: 'ILO / OECD',
-  });
+  // --- SURVIVAL MEDYAN SÜRE HESABI (AY) ---
+  // Taban süre: TÜİK bölüm ortalama ilk iş süresi, hedef rol seçiciliği ve bireysel hazard ile ölçeklenir
+  const baseMedianMonths = dept.firstJobMonths * 0.72; // 6 aylık aktif arama eşleşmesi için kayıtlı istihdam lag düzeltmesi
+  const individualHazardExponent =
+    (competitivenessScore - 54) * 0.022 +
+    (domainReadinessScore - 54) * 0.01 +
+    (sectorBlendDemand - 72) * 0.012 -
+    (prof.selectivityIndex - 68) * 0.016 +
+    (graduationHorizonShift + abroadShift + activeSearchFunnelShift + crossFieldGapPenalty) * 0.018;
 
-  // Mezuniyet sonrası temel olasılık (tüm öğrenciler için anlamlı hedef metrik)
-  const rawGraduationPlacement =
-    baseAbsorption * 0.85 + compLift + abroadDelta + educationStatusDelta + funnelDelta + aiPlacementBalance;
+  // Genel iş (herhangi bir uygun rol) vs Hedef pozisyon vs Beklentiyi karşılayan iş için medyan aylar
+  const medianMonthsGeneral = clamp(
+    baseMedianMonths * Math.exp(-individualHazardExponent * 0.85) * 0.78,
+    1.5,
+    28,
+  );
+  const medianMonthsTarget = clamp(
+    baseMedianMonths * Math.exp(-individualHazardExponent) * (0.95 + (prof.selectivityIndex - 60) * 0.008),
+    2.0,
+    34,
+  );
+  const expectationPenaltyExp =
+    (salaryExpectationDelta + companyRestrictionDelta + flexibilityDelta) * 0.024;
+  const medianMonthsExpectationMet = clamp(
+    medianMonthsTarget * Math.exp(-expectationPenaltyExp),
+    2.2,
+    40,
+  );
 
-  // Öğrenciyse: 6 aylık iş bulma olasılığı (staj/yarı zamanlı/erken iş) sınıf seviyesine göre ayrışır!
-  let jobPlacement6MonthPercent: number;
-  let postGraduationPlacementPercent: number | null = null;
-
-  if (stageMeta.isStudent) {
-    // 4. sınıf veya yüksek lisans: 6 ay içinde tam zamanlı işe geçiş mümkün
-    // Hazırlık / 1. / 2. sınıf: 6 ayda tam zamanlı iş olasılığı sınıf kısıtı nedeniyle doğal olarak daha sınırlı
-    const stage6MonthFactor: Record<UserProfile['academicStage'], number> = {
-      hazirlik: 0.42,
-      sinif_1: 0.52,
-      sinif_2: 0.66,
-      sinif_3: 0.82,
-      sinif_4: 0.96,
-      yuksek_lisans: 0.98,
-      yeni_mezun: 1.0,
-      calisan: 1.0,
-    };
-    const stagePenalty = (1 - stage6MonthFactor[profile.academicStage]) * 38;
-    jobPlacement6MonthPercent = Math.round(clamp(rawGraduationPlacement - stagePenalty, 12, 92));
-
-    // Mezuniyet sonrası olasılık: kalan dönem sayısında doğal gelişim payı + mevcut profil trendi
-    const runwayBonus = stageMeta.expectedMonthsToGrad >= 24 ? 5 : stageMeta.expectedMonthsToGrad >= 12 ? 3 : 0;
-    postGraduationPlacementPercent = Math.round(clamp(rawGraduationPlacement + runwayBonus, 18, 95));
-
-    placementAttributions.push({
-      id: 'pl_stage_window',
-      label: `Sınıf Kısıtı (${stageMeta.shortLabel} → 6 Aylık Pencere)`,
-      category: 'Eğitim',
-      delta: Number((-stagePenalty).toFixed(1)),
-      displayDelta: formatSigned(-stagePenalty, '%'),
-      explanation: `Aktif ${stageMeta.shortLabel} öğrencisi olarak 6 aylık pencerede tam zamanlı işe giriş doğal olarak sınırlıdır; mezuniyet sonrası olasılığınız ayrı olarak %${postGraduationPlacementPercent} hesaplandı.`,
-      sourceTag: 'Akademik Takvim',
-    });
-  } else {
-    // Yeni mezun / çalışan
-    const employedBonus = profile.isCurrentlyEmployed ? 6 : -4;
-    jobPlacement6MonthPercent = Math.round(clamp(rawGraduationPlacement + employedBonus, 14, 94));
-  }
-
-  // =========================================================================
-  // 6. MESLEKİ GELECEK SKORU (0 - 100, 5–10 YIL)
-  // =========================================================================
-  const aiResilience5_10Y = Math.round(
+  // Survival olasılıkları (6 ay içinde işe girme)
+  // Kural: Genel >= Hedef Pozisyon >= Beklentileri Karşılayan!
+  const bazGeneralProb = Math.round(clamp(survivalProbWithinMonths(medianMonthsGeneral, 6) * 100, 12, 92));
+  const bazTargetProb = Math.round(
+    clamp(Math.min(bazGeneralProb - 2, survivalProbWithinMonths(medianMonthsTarget, 6) * 100), 8, 88),
+  );
+  const bazExpectationProb = Math.round(
     clamp(
-      (100 - aiAutomationRiskPercent) * 0.55 +
-        aiOpportunityScore * 0.3 +
-        aiAdaptationScore * 0.15,
-      18,
-      96,
+      Math.min(bazTargetProb, survivalProbWithinMonths(medianMonthsExpectationMet, 6) * 100),
+      5,
+      85,
     ),
   );
 
-  const futureSubscores: FutureOutlookSubscores = {
-    employmentPotential: Math.round(
-      clamp(sector.employmentPotential5_10Y * 0.65 + prof.iskurHardToFill * 0.35, 25, 97),
-    ),
-    salaryGrowthPotential: Math.round(
-      clamp(
-        sector.salaryGrowth5_10Y * 0.8 +
-          (profile.workGeography !== 'turkiye' || profile.remoteOpenness === 'uzaktan_global' ? 8 : 0),
-        25,
-        98,
-      ),
-    ),
-    aiResilience: aiResilience5_10Y,
-    sectorGrowth: sector.sectorGrowth5_10Y,
-    newRoleCreationPotential: sector.newRoleCreation5_10Y,
-  };
+  // Bugünkü durum (aktif öğrenci henüz mezun olmadığı için bugünkü tam zamanlı konum daha düşüktür)
+  const todayPenalty = stageMeta.isStudent ? yearsToGrad * 8 + 6 : 0;
+  const todayGeneralBaz = Math.round(clamp(bazGeneralProb - todayPenalty, 8, 90));
 
+  // Mesleki Gelecek Skoru (5–10 yıl)
+  const aiResilience = Math.round(
+    clamp((100 - aiAutomationRiskPercent) * 0.52 + aiOpportunityScore * 0.3 + aiAdaptationScore * 0.18, 18, 96),
+  );
+  const futureSubscores = {
+    employmentPotential: Math.round(clamp(sectorBlendDemand * 0.5 + prof.demandIndex * 0.5, 25, 96)),
+    salaryGrowthPotential: Math.round(
+      clamp(58 + (primarySector.salaryMultiplier - 0.9) * 58 + (profile.workGeography !== 'turkiye' ? 8 : 0), 30, 96),
+    ),
+    aiResilience,
+    sectorGrowth: Math.round(clamp(55 + sectorBlendGrowth * 5.2, 28, 96)),
+    newRoleCreationPotential: primarySector.newRoleCreationScore,
+  };
   const careerFutureScore = Math.round(
     clamp(
       futureSubscores.employmentPotential * 0.24 +
@@ -631,10 +697,9 @@ export function runStatisticalAnalysis(profile: UserProfile): StatisticalAnalysi
         futureSubscores.sectorGrowth * 0.18 +
         futureSubscores.newRoleCreationPotential * 0.16,
       18,
-      97,
+      96,
     ),
   );
-
   const careerFutureBand: StatisticalAnalysisOutput['careerFutureBand'] =
     careerFutureScore >= 78
       ? 'Yüksek Dayanıklılık'
@@ -644,179 +709,208 @@ export function runStatisticalAnalysis(profile: UserProfile): StatisticalAnalysi
           ? 'Orta Riskli'
           : 'Yapısal Baskı';
 
-  const futureAttributions: FactorAttribution[] = [
+  // --- 3 SENARYO (İYİMSER / BAZ / KÖTÜMSER) ---
+  // Belirsizlik ufku arttıkça (mezuniyete kalan yıl + sektör döngüselliği) senaryo makası genişler!
+  const horizonSpread = Math.round(6 + yearsToGrad * 2.5 + primarySector.cyclicality * 4);
+  const pessimisticExtraAiHit = aiAutomationRiskPercent >= 50 && aiAdaptationScore < 55 ? 6 : 2;
+
+  const medianRangeLow = Number(Math.max(1.0, medianMonthsTarget * 0.72).toFixed(1));
+  const medianRangeHigh = Number(Math.min(36, medianMonthsTarget * 1.38).toFixed(1));
+
+  const scenarios: ScenarioProjection[] = [
     {
-      id: 'fut_emp',
-      label: '5–10 Yıllık İstihdam Potansiyeli',
-      category: 'Piyasa & Hedef',
-      delta: futureSubscores.employmentPotential - 65,
-      displayDelta: `${futureSubscores.employmentPotential}/100`,
-      explanation: `${sector.shortName} sektörünün orta-uzun vadeli iş gücü emilim kapasitesi ve işveren talep sürekliliği.`,
-      sourceTag: 'WEF 2025 / İŞKUR',
+      id: 'iyimser',
+      label: 'İyimser Senaryo',
+      todayGeneralProb: Math.round(clamp(todayGeneralBaz + 7, 10, 95)),
+      graduationGeneralProb: Math.round(clamp(bazGeneralProb + horizonSpread, 15, 96)),
+      graduationTargetRoleProb: Math.round(clamp(bazTargetProb + horizonSpread, 12, 94)),
+      graduationExpectationMetProb: Math.round(clamp(bazExpectationProb + horizonSpread - 1, 8, 92)),
+      postGrad3to5YScore: Math.round(clamp(careerFutureScore + 10, 25, 98)),
+      estimatedSearchMonthsMin: Number(Math.max(1.0, medianMonthsTarget * 0.55).toFixed(1)),
+      estimatedSearchMonthsMax: Number(Math.max(2.0, medianMonthsTarget * 0.95).toFixed(1)),
+      assumptions: [
+        `Türkiye ve hedef piyasada güçlü büyüme (${primarySector.shortName} istihdamı +%${(sectorBlendGrowth + 2.5).toFixed(1)}/yıl).`,
+        'AI dönüşümü yeni hibrit uzmanlık rolleri açarak işe alım hacmini genişletir.',
+        'Mezuniyet dönemine kadar mevcut temel yetkinliklerin sektörel taleple uyumlu kalması.',
+      ],
     },
     {
-      id: 'fut_sal',
-      label: 'Maaş Gelişim Potansiyeli',
-      category: 'Piyasa & Hedef',
-      delta: futureSubscores.salaryGrowthPotential - 65,
-      displayDelta: `${futureSubscores.salaryGrowthPotential}/100`,
-      explanation: 'Kıdem ve uzmanlaşma arttıkça reel gelir büyümesi ve global ücret yakınsama potansiyeli.',
-      sourceTag: 'OECD / Piyasa Verisi',
+      id: 'baz',
+      label: 'Baz Senaryo (Ana Tahmin)',
+      todayGeneralProb: todayGeneralBaz,
+      graduationGeneralProb: bazGeneralProb,
+      graduationTargetRoleProb: bazTargetProb,
+      graduationExpectationMetProb: bazExpectationProb,
+      postGrad3to5YScore: careerFutureScore,
+      estimatedSearchMonthsMin: medianRangeLow,
+      estimatedSearchMonthsMax: medianRangeHigh,
+      assumptions: [
+        `TÜİK (%${DATASET_META.trOverallUnemployment}) ve ${dept.name} (%${dept.tuikEmploymentRate}) tarihsel istihdam trendlerinin sürmesi.`,
+        `${primarySector.shortName} sektöründe yıllık %${sectorBlendGrowth.toFixed(1)} baz istihdam büyümesi ve mevcut mezun arzı (${dept.annualGraduateSupplyIndex}/100).`,
+        'Mevcut profiliniz baz alınır; henüz edinmediğiniz beceriler varmış gibi kabul edilmez.',
+      ],
     },
     {
-      id: 'fut_ai',
-      label: 'AI Karşısında Yapısal Dayanıklılık',
-      category: 'AI Adaptasyon',
-      delta: futureSubscores.aiResilience - 65,
-      displayDelta: `${futureSubscores.aiResilience}/100`,
-      explanation: `Otomasyon riski (%${aiAutomationRiskPercent}) ile AI fırsat skoru (${aiOpportunityScore}/100) ve kişisel adaptasyonunuzun bileşik dengesi.`,
-      sourceTag: 'ILO WP 140 / OECD',
-    },
-    {
-      id: 'fut_new',
-      label: 'Yeni İş Alanı Oluşturma İhtimali',
-      category: 'Piyasa & Hedef',
-      delta: futureSubscores.newRoleCreationPotential - 65,
-      displayDelta: `${futureSubscores.newRoleCreationPotential}/100`,
-      explanation: 'WEF 2025 projeksiyonlarına göre sektörün hibrit ve yeni uzmanlık rolleri üretme hızı.',
-      sourceTag: 'WEF Future of Jobs 2025',
+      id: 'kotumser',
+      label: 'Kötümser Senaryo',
+      todayGeneralProb: Math.round(clamp(todayGeneralBaz - 8, 5, 85)),
+      graduationGeneralProb: Math.round(clamp(bazGeneralProb - horizonSpread - 2, 6, 86)),
+      graduationTargetRoleProb: Math.round(
+        clamp(bazTargetProb - horizonSpread - pessimisticExtraAiHit, 4, 82),
+      ),
+      graduationExpectationMetProb: Math.round(
+        clamp(bazExpectationProb - horizonSpread - pessimisticExtraAiHit - 2, 3, 78),
+      ),
+      postGrad3to5YScore: Math.round(clamp(careerFutureScore - 14 - (pessimisticExtraAiHit > 2 ? 5 : 0), 12, 86)),
+      estimatedSearchMonthsMin: Number(Math.min(30, medianMonthsTarget * 1.15).toFixed(1)),
+      estimatedSearchMonthsMax: Number(Math.min(42, medianMonthsTarget * 1.95).toFixed(1)),
+      assumptions: [
+        `Ekonomik durgunluk / sıkı finansman koşulları (${primarySector.shortName} döngüsellik katsayısı: ${primarySector.cyclicality.toFixed(2)}x).`,
+        'AI otomasyonu nedeniyle giriş seviyesi (junior) kadrolarda daralma ve artan mezun rekabeti.',
+        'Katı maaş/şirket beklentilerinde işe yerleşme süresinin belirgin biçimde uzaması.',
+      ],
     },
   ];
 
   // =========================================================================
-  // 7. KARŞILAŞTIRMA SİSTEMİ (4 KOHORT — TAHMİNİ / SINIRLI VERİ ŞEFFAFLIĞIYLA)
+  // 7. 4 GRUPLU ÖĞRENCİ KARŞILAŞTIRMASI (SAHTE KESİNLİK YOK!)
   // =========================================================================
-  const effectiveUserPlacementForCompare = postGraduationPlacementPercent ?? jobPlacement6MonthPercent;
-
   const estimatePercentile = (userVal: number, peerVal: number): number => {
-    // Normal dağılım yaklaşık CDF (std ~15)
     const z = (userVal - peerVal) / 15;
-    const pct = Math.round(100 / (1 + Math.exp(-1.7 * z)));
-    return clamp(pct, 5, 96);
+    return clamp(Math.round(100 / (1 + Math.exp(-1.7 * z))), 5, 95);
   };
 
   const peerComparisons: PeerComparisonGroup[] = [
     {
       id: 'department',
       label: 'Aynı Bölümdeki Öğrenciler',
-      description: dept.label,
-      dataSufficiency: dept.exactTuikMatched ? 'Tahmini Referans' : 'Sınırlı Veri',
-      basisNote: dept.exactTuikMatched
-        ? `TÜİK/YÖK 2025 bölüm istihdam (%${dept.employmentRate}) ve bölüm GPA normu (${dept.typicalGpa4.toFixed(2)}) üzerinden türetilmiş referans kohort.`
-        : 'Bölüm katalogda "Diğer" seçildiği için temsil edici bölüm kohortu sınırlıdır; yüzdelik dilim üretilmedi.',
+      description: resolvedDept.displayLabel,
+      dataSufficiency: !resolvedDept.isApproximate && dept.exactTuikMatched ? 'Tahmini Makro Referans' : 'Sınırlı Veri',
+      basisNote: !resolvedDept.isApproximate
+        ? `TÜİK/YÖK 2025 bölüm istihdam (%${dept.tuikEmploymentRate}) ve bölüm GPA normu (${dept.typicalGpa4.toFixed(2)}) üzerinden türetilmiş makro referans; canlı mikro öğrenci anketi değildir.`
+        : 'Manuel/yaklaşık bölüm eşleşmesi nedeniyle temsil edici bölüm dağılımı sınırlıdır; yüzdelik dilim üretilmedi.',
       userCompetitiveness: competitivenessScore,
       peerCompetitiveness: dept.peerCompetitivenessBase,
       userAiAdaptation: aiAdaptationScore,
       peerAiAdaptation: dept.peerAiAdaptationBase,
-      userPlacement: effectiveUserPlacementForCompare,
-      peerPlacement: Math.round(dept.employmentRate * 0.88),
-      percentileEstimate: dept.exactTuikMatched
-        ? estimatePercentile(competitivenessScore, dept.peerCompetitivenessBase)
-        : null,
+      userTargetProb: bazTargetProb,
+      peerTargetProb: Math.round(dept.tuikEmploymentRate * 0.72),
+      percentileEstimate:
+        !resolvedDept.isApproximate && dept.exactTuikMatched
+          ? estimatePercentile(competitivenessScore, dept.peerCompetitivenessBase)
+          : null,
     },
     {
       id: 'class_year',
       label: 'Aynı Sınıftaki Öğrenciler',
-      description: stageMeta.label,
-      dataSufficiency: 'Tahmini Referans',
-      basisNote: `${stageMeta.shortLabel} seviyesindeki tipik staj, proje ve AI kullanım normlarından türetilmiş tahmini referans.`,
+      description: `${stageMeta.label} (${estimatedGraduationYear} Mezuniyet Kohortu)`,
+      dataSufficiency: 'Tahmini Makro Referans',
+      basisNote: `${stageMeta.label} düzeyindeki staj, proje ve AI adaptasyon normlarına göre kalibre edilmiş tahmini referans.`,
       userCompetitiveness: competitivenessScore,
       peerCompetitiveness: stageMeta.peerCompetitivenessBase,
       userAiAdaptation: aiAdaptationScore,
       peerAiAdaptation: stageMeta.peerAiAdaptationBase,
-      userPlacement: jobPlacement6MonthPercent,
-      peerPlacement: Math.round(stageMeta.peerCompetitivenessBase * 0.85),
+      userTargetProb: bazTargetProb,
+      peerTargetProb: Math.round(stageMeta.peerCompetitivenessBase * 0.8),
       percentileEstimate: estimatePercentile(competitivenessScore, stageMeta.peerCompetitivenessBase),
     },
     {
       id: 'sector',
       label: 'Aynı Sektöre Yönelen Adaylar',
-      description: sector.shortName,
-      dataSufficiency: prof.mapped ? 'Tahmini Referans' : 'Sınırlı Veri',
-      basisNote: prof.mapped
-        ? `İŞKUR talep endeksi (${sector.iskurDemandIndex}/100) ve LinkedIn erken kariyer beceri yoğunluğuna göre tahmini aday havuzu.`
-        : 'Hedef meslek "Diğer" seçildiği için sektörel aday havuzu karşılaştırması sınırlı doğruluktadır.',
+      description: primarySector.name,
+      dataSufficiency: !resolvedProf.isApproximate ? 'Tahmini Makro Referans' : 'Sınırlı Veri',
+      basisNote: !resolvedProf.isApproximate
+        ? `İŞKUR sektörel talep (${primarySector.iskurDemandIndex}/100) ve LinkedIn beceri profili referanslı tahmini aday medyanı.`
+        : 'Serbest metin hedef rol nedeniyle sektörel aday havuzu karşılaştırması sınırlı veri içerir; yüzdelik üretilmedi.',
       userCompetitiveness: competitivenessScore,
-      peerCompetitiveness: sector.peerCompetitivenessBase,
+      peerCompetitiveness: primarySector.peerCompetitivenessBase,
       userAiAdaptation: aiAdaptationScore,
-      peerAiAdaptation: sector.peerAiAdaptationBase,
-      userPlacement: effectiveUserPlacementForCompare,
-      peerPlacement: Math.round(sector.iskurDemandIndex * 0.8),
-      percentileEstimate: prof.mapped
-        ? estimatePercentile(competitivenessScore, sector.peerCompetitivenessBase)
+      peerAiAdaptation: primarySector.peerAiAdaptationBase,
+      userTargetProb: bazTargetProb,
+      peerTargetProb: Math.round(primarySector.iskurDemandIndex * 0.68),
+      percentileEstimate: !resolvedProf.isApproximate
+        ? estimatePercentile(competitivenessScore, primarySector.peerCompetitivenessBase)
         : null,
     },
     {
       id: 'general_student',
       label: 'Genel Üniversite Öğrencisi Profili',
       description: 'Türkiye Yükseköğretim Geneli',
-      dataSufficiency: 'Tahmini Referans',
-      basisNote: `TÜİK 2025 lisans istihdam ortalaması (%${DATASET_META.trBachelorEmploymentRate}) ve genel öğrenci yetkinlik medyanı baz alınmıştır.`,
+      dataSufficiency: 'Tahmini Makro Referans',
+      basisNote: `TÜİK 2025 lisans istihdam (%${DATASET_META.trBachelorEmploymentRate}) ve genel öğrenci yetkinlik dağılımı baz alınmıştır.`,
       userCompetitiveness: competitivenessScore,
       peerCompetitiveness: 52,
       userAiAdaptation: aiAdaptationScore,
       peerAiAdaptation: 44,
-      userPlacement: effectiveUserPlacementForCompare,
-      peerPlacement: 64,
+      userTargetProb: bazTargetProb,
+      peerTargetProb: 54,
       percentileEstimate: estimatePercentile(competitivenessScore, 52),
     },
   ];
 
   // =========================================================================
-  // 8. VERİ GÜVENİLİRLİĞİ & BELİRSİZLİK BANDI (± MARJ)
+  // 8. GÜVEN DÜZEYİ & GELECEK UFUK BELİRSİZLİĞİ (Kural 9 & 10)
   // =========================================================================
-  let confidenceScore = 86;
+  let confScore = 84;
   const coverageNotes: string[] = [];
   const limitations: string[] = [];
 
-  if (dept.exactTuikMatched) {
-    coverageNotes.push(`TÜİK/YÖK 2025 bölüm istihdam oranı (%${dept.employmentRate}) ve akademik zorluk katsayısı (${dept.academicDifficulty.toFixed(2)}x) eşleşti.`);
+  if (!resolvedDept.isApproximate) {
+    coverageNotes.push(`TÜİK/YÖK 2025 "${dept.name}" verisi (%${dept.tuikEmploymentRate} istihdam, ${dept.firstJobMonths} ay ilk iş) doğrudan eşleşti.`);
   } else {
-    confidenceScore -= 14;
-    limitations.push('Bölüm "Diğer" seçildiği için genel lisans ortalaması (%73,9) uygulandı.');
+    confScore -= 13;
+    limitations.push(`Manuel bölüm girişi en yakın kategoriye ("${dept.name}") eşlendi; bölüm özelinde ek belirsizlik bulunur.`);
   }
 
-  if (prof.mapped) {
-    coverageNotes.push(`ILO WP 140 & OECD AI görev katsayıları "${prof.label}" için birebir eşleşti.`);
+  if (!resolvedProf.isApproximate) {
+    coverageNotes.push(`ILO WP 140 / OECD / WEF 2025 katsayıları "${prof.name}" rolüyle eşleşti.`);
   } else {
-    confidenceScore -= 14;
-    limitations.push('Hedef meslek katalogda "Diğer" olduğu için sektör ortalaması AI katsayıları kullanıldı.');
+    confScore -= 12;
+    limitations.push(`Serbest metin hedef meslek en yakın rol kategorisine ("${prof.name}") eşlendi.`);
   }
 
-  if (normalizedGpa4 !== null) {
-    coverageNotes.push(`GPA (${profile.gpaValue} / ${profile.gpaScale}'lük sistem) 4,00 ölçeğine normalize edildi (${normalizedGpa4.toFixed(2)}).`);
+  if (gpaParsed.isEmpty) {
+    confScore -= 8;
+    limitations.push('Not ortalaması girilmediği için akademik bileşen nötr kabul edildi (eksik veri sıfır sayılmadı).');
+  } else if (!gpaParsed.isValid) {
+    confScore -= 10;
+    limitations.push('Not ortalaması geçerli aralık dışında olduğu için nötr taban kullanıldı.');
   } else {
-    confidenceScore -= 10;
-    limitations.push('Not ortalaması "Diğer" ölçekte veya boş olduğu için akademik başarı nötr kabul edildi.');
+    coverageNotes.push(`GPA (${gpaParsed.normalized4?.toFixed(2)}/4,00) bölüm zorluk katsayısı (${dept.academicDifficulty.toFixed(2)}x) ile kalibre edildi.`);
   }
 
-  if (abroadFrictionApplied) {
-    coverageNotes.push(`${destMarket.label} için OECD Education at a Glance yükseköğretim işsizlik oranı (%${destMarket.tertiaryUnemploymentRate}) dahil edildi.`);
-    confidenceScore -= 5;
-    limitations.push('Yurt dışı vize/sponsorluk koşulları dönemlik göç politikalarına bağlı olduğundan ek belirsizlik payı içerir.');
-  } else if (!city.exactTuik) {
-    confidenceScore -= 4;
-    limitations.push(`${city.name} için TÜİK İBBS-2 bölgesel işsizlik referansı kullanıldı.`);
+  if (answeredDomainCount < dynamicQ.questions.length) {
+    confScore -= 6;
+    limitations.push(`Dinamik alan sorularının ${dynamicQ.questions.length - answeredDomainCount} tanesi boş bırakıldığı için muhafazakâr taban uygulandı.`);
+  } else {
+    coverageNotes.push(`${dynamicQ.questions.length} adet bölüme/mesleğe özgü dinamik alan sorusu modele işlendi.`);
   }
 
-  if (profile.universityName.trim().length === 0) {
-    confidenceScore -= 4;
-    limitations.push('Üniversite adı girilmediği için seçilen üniversite grubu üzerinden genel katsayı kullanıldı.');
+  // Kural 10: Mezuniyete kalan yıl uzadıkça belirsizlik artar ve tahmin aralığı genişler!
+  if (yearsToGrad >= 3) {
+    confScore -= yearsToGrad * 3;
+    limitations.push(`Mezuniyet yılınız (${estimatedGraduationYear}) ${yearsToGrad} yıl ileride olduğu için makroekonomi ve AI hızı kaynaklı tahmin aralığı bilinçli olarak genişletildi.`);
   }
 
-  limitations.push('Grup karşılaştırmaları (aynı bölüm/sınıf/sektör) resmi makro dağılımlardan türetilen tahmini benchmark değerleridir; canlı mikro anket veri tabanı değildir.');
+  if (profile.workGeography !== 'turkiye') {
+    confScore -= 5;
+    limitations.push(`${destMarket.label} hedefi için OECD verisi kullanıldı ancak vize/sponsorluk koşulları dönemsel politika riski taşır.`);
+  }
 
-  confidenceScore = clamp(confidenceScore, 44, 92);
-  const confidenceLevel: ConfidenceMetadata['level'] =
-    confidenceScore >= 76 ? 'Yüksek' : confidenceScore >= 60 ? 'Orta' : 'Sınırlı';
-  const marginOfError = confidenceScore >= 78 ? 5 : confidenceScore >= 62 ? 8 : 12;
+  limitations.push('Model, bireysel etiketli mikro veriyle eğitilmiş bir kara kutu ML değil; TÜİK/YÖK/İŞKUR/OECD/WEF/ILO makro istatistikleriyle kalibre edilmiş açıklanabilir Survival & Çok Faktörlü Senaryo modelidir.');
 
-  const overallConfidence: ConfidenceMetadata = {
-    score: confidenceScore,
-    level: confidenceLevel,
+  confScore = clamp(confScore, 38, 90);
+  const marginOfError = Math.round(clamp(5 + yearsToGrad * 2 + (100 - confScore) * 0.14, 5, 18));
+  const confLevel: ConfidenceMetadata['level'] =
+    confScore >= 74 ? 'Yüksek' : confScore >= 56 ? 'Orta' : 'Sınırlı';
+
+  const confidence: ConfidenceMetadata = {
+    score: confScore,
+    level: confLevel,
     marginOfError,
-    isSufficientForExactEstimate: confidenceScore >= 62,
     dataDate: DATASET_META.updatedAt,
+    modelCalibrationNote:
+      'Geçici/Makro-Kalibre Tahmin Modeli: Gerçek bireysel mikro eğitim veri seti olmadan sahte ML kesinliği üretilmez; resmi makro istatistikler Survival (Exponential Hazard) ve 3 senaryolu projeksiyonla birleştirilir.',
     coverageNotes,
     limitations,
   };
@@ -824,12 +918,27 @@ export function runStatisticalAnalysis(profile: UserProfile): StatisticalAnalysi
   return {
     generatedAt: new Date().toISOString(),
     isStudent: stageMeta.isStudent,
-    normalizedGpa4,
-    difficultyAdjustedGpaScore,
+    currentYear: CURRENT_ANALYSIS_YEAR,
+    estimatedGraduationYear,
+    yearsToGraduation: yearsToGrad,
 
-    jobPlacement6MonthPercent,
-    postGraduationPlacementPercent,
-    placementConfidence: overallConfidence,
+    matchedDepartmentName: resolvedDept.displayLabel,
+    departmentMatchIsApproximate: resolvedDept.isApproximate,
+    matchedProfessionName: resolvedProf.displayLabel,
+    professionMatchIsApproximate: resolvedProf.isApproximate,
+    primarySectorName: primarySector.name,
+    activeDomainPoolId: dynamicQ.primaryPool,
+    activeDomainQuestionsCount: dynamicQ.questions.length,
+
+    gpaParsed,
+    difficultyAdjustedGpaScore,
+    domainReadinessScore,
+
+    generalPlacementProbPercent: bazGeneralProb,
+    targetRolePlacementProbPercent: bazTargetProb,
+    expectationMetProbPercent: bazExpectationProb,
+    estimatedSearchMonthsMedian: Number(medianMonthsTarget.toFixed(1)),
+    estimatedSearchMonthsRange: [medianRangeLow, medianRangeHigh],
 
     aiAutomationRiskPercent,
     aiTransformationRiskPercent,
@@ -844,23 +953,22 @@ export function runStatisticalAnalysis(profile: UserProfile): StatisticalAnalysi
     careerFutureBand,
     futureSubscores,
 
-    macroContext: {
-      targetMarketLabel: destMarket.label,
-      targetMarketUnemploymentPercent: destMarket.tertiaryUnemploymentRate,
-      departmentEmploymentRate: dept.employmentRate,
-      departmentFirstJobMonths: dept.firstJobMonths,
-      sectorDemandIndex: sector.iskurDemandIndex,
-      abroadFrictionApplied,
-    },
+    expectationRealismScore,
+    marketEntrySalaryTry2026,
+    projectedGraduationSalaryTry,
+    userSalaryRatioToMarket,
+    companyPoolCoveragePercent,
 
+    scenarios,
     attributions: {
-      placement: placementAttributions.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta)),
+      targetPlacement: targetPlacementAttributions.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta)),
+      expectationAlignment: expectationAttributions,
       competitiveness: compAttributions.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta)),
       aiAdaptation: aiAttributions,
-      careerFuture: futureAttributions,
+      domainReadiness: domainAttributions,
     },
 
     peerComparisons,
-    overallConfidence,
+    confidence,
   };
 }

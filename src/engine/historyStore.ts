@@ -1,8 +1,7 @@
 import type { AnalysisSnapshot, StatisticalAnalysisOutput, UserProfile } from '../types/assessment';
-import { getDepartmentRef, getSectorRef } from '../data/trLaborMarketData';
 
-const PROFILE_STORAGE_KEY = 'kariyer_terminal_profile_v2';
-const HISTORY_STORAGE_KEY = 'kariyer_terminal_snapshots_v2';
+const PROFILE_STORAGE_KEY = 'kariyer_terminal_profile_v3';
+const HISTORY_STORAGE_KEY = 'kariyer_terminal_snapshots_v3';
 
 export function loadSavedProfile(fallback: UserProfile): UserProfile {
   try {
@@ -38,8 +37,6 @@ export function saveSnapshot(
   stats: StatisticalAnalysisOutput,
   customLabel?: string,
 ): AnalysisSnapshot[] {
-  const dept = getDepartmentRef(profile.departmentId);
-  const sector = getSectorRef(profile.targetSectorId);
   const existing = loadSnapshots();
 
   const snapshot: AnalysisSnapshot = {
@@ -48,12 +45,15 @@ export function saveSnapshot(
     label:
       customLabel?.trim() ||
       profile.profileLabel?.trim() ||
-      `${dept.label.split('/')[0].trim()} · ${sector.shortName}`,
+      `${stats.matchedDepartmentName} → ${stats.matchedProfessionName}`,
     academicStage: profile.academicStage,
-    departmentLabel: dept.label,
-    targetSectorLabel: sector.shortName,
-    jobPlacement6MonthPercent: stats.jobPlacement6MonthPercent,
-    postGraduationPlacementPercent: stats.postGraduationPlacementPercent,
+    graduationYear: stats.estimatedGraduationYear,
+    departmentName: stats.matchedDepartmentName,
+    professionName: stats.matchedProfessionName,
+    generalPlacementProbPercent: stats.generalPlacementProbPercent,
+    targetRolePlacementProbPercent: stats.targetRolePlacementProbPercent,
+    expectationMetProbPercent: stats.expectationMetProbPercent,
+    estimatedSearchMonthsMedian: stats.estimatedSearchMonthsMedian,
     aiAutomationRiskPercent: stats.aiAutomationRiskPercent,
     aiAdaptationScore: stats.aiAdaptationScore,
     competitivenessScore: stats.competitivenessScore,
@@ -61,7 +61,7 @@ export function saveSnapshot(
     profile: structuredClone(profile),
   };
 
-  const next = [snapshot, ...existing].slice(0, 20);
+  const next = [snapshot, ...existing].slice(0, 25);
   try {
     localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(next));
   } catch {
